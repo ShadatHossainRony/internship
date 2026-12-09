@@ -5,3 +5,6 @@ day-*/*.pdf
 # Python
 .venv/
 __pycache__/
+
+# Local settings (may hold secrets)
+.env
