@@ -1,6 +1,102 @@
 # Day 7: Authentication & Security
 
-The Day 6 User API, extended with registration, login, protected routes and roles. These notes cover the topics of the day: how to prove who a user is (authentication), what they may do (authorization), and how to keep tokens, passwords and secrets safe. Each section compares the options with their tradeoffs and use cases.
+The Day 6 User API, extended with registration, login, protected routes and roles. The notes below cover the topics of the day: how to prove who a user is (authentication), what they may do (authorization), and how to keep tokens, passwords and secrets safe. Each section compares the options with their tradeoffs and use cases.
+
+## Setup
+
+Requirements: the PostgreSQL container from Day 3. Day 7 uses its own database, `task_tracker_auth`, so the Day 5 and Day 6 databases are left as they are.
+
+```bash
+cd day-7
+createdb -h localhost -U postgres_admin task_tracker_auth
+cp .env.example .env               # fill in DATABASE_URL and JWT_SECRET_KEY (command inside)
+uv sync
+uv run alembic upgrade head        # Day 5 tables + password_hash + role
+uv run fastapi dev app/main.py     # http://127.0.0.1:8000/docs, "Authorize" button to log in
+uv run python -m app.make_admin you@example.com   # after registering: makes the first admin
+uv run pytest -q
+uv run ruff check . && uv run ruff format --check .
+```
+
+Postman / Newman (server running, with an admin account):
+
+```bash
+npx newman run postman/auth-api.postman_collection.json \
+  --env-var adminEmail=you@example.com --env-var adminPassword='your password'
+```
+
+## Structure
+
+| File | Contents |
+|------|----------|
+| `app/security.py` | Argon2id hashing, JWT creation, `get_current_user`, `require_admin`, audit logger |
+| `app/routers/auth.py` | `/auth/register`, `/auth/login` |
+| `app/routers/users.py` | `/users` routes with authentication and role checks |
+| `app/config.py` | settings from env / `.env`: secrets without defaults, CORS origins |
+| `app/main.py` | app, CORS, security headers, 422 and database error handlers, logging |
+| `app/schemas.py` | `UserRegister`, `UserUpdate`, `UserRead`, `Token`, `RoleUpdate` |
+| `app/models.py` | Day 6 models + `User.password_hash` and `User.role` |
+| `app/make_admin.py` | command that makes an existing user an admin |
+| `migrations/` | Day 5 migrations + `add password_hash` + `add role` (with the `user_role` enum) |
+| `tests/` | pytest: one file per area (auth, RBAC, config/CORS, exposure, users) |
+| `postman/auth-api.postman_collection.json` | every endpoint, valid and invalid requests, member and admin |
+| `docs/` | reference PDFs (NIST, RFCs) |
+
+## Endpoints
+
+| Method | Path | Who | Body | Success | Errors |
+|--------|------|-----|------|---------|--------|
+| POST | `/auth/register` | public | `UserRegister` (JSON, password ≥ 15 characters, no `role`) | 201 + user | 409 email taken, 422 |
+| POST | `/auth/login` | public | form: `username` (the email), `password` | 200 + `{access_token, token_type, expires_in}` | 401 incorrect email or password |
+| GET | `/users/me` | logged in | | 200 + own user | 401 |
+| GET | `/users` | admin | | 200 + list | 401, 403, 422 |
+| GET | `/users/{user_id}` | own account or admin | | 200 + user | 401, 403, 404, 422 |
+| PATCH | `/users/{user_id}` | own account or admin | `UserUpdate` (no `role`) | 200 + user | 401, 403, 404, 409, 422 |
+| DELETE | `/users/{user_id}` | own account or admin | | 204 | 401, 403, 404, 409 still owns data |
+| PATCH | `/users/{user_id}/role` | admin, not on themselves | `{"role": "member" \| "admin"}` | 200 + user | 400 own role, 401, 403, 404, 422 |
+
+- The token goes in the `Authorization: Bearer <token>` header and expires after 30 minutes.
+- **401:** missing, invalid or expired token. **403:** valid token, not allowed.
+- A member gets 403 for any other id, even one that doesn't exist, so ids can't be probed.
+
+## Assignment
+
+| # | Task | How |
+|---|------|-----|
+| 1 | Registration with secure password hashing | `pwdlib` Argon2id (64 MiB, t=3, p=4) with a random salt per password; only `password_hash` is stored; `UserRead` has no password field |
+| 2 | Login with JWT and access-token expiry | `OAuth2PasswordRequestForm`; PyJWT HS256 token with `sub`, `iat`, `exp` (30 min); one message for every failure; dummy hash for unknown emails (equal timing); `Cache-Control: no-store`; hash upgraded on login if settings change |
+| 3 | `current_user` dependency, protected routes | `get_current_user` checks signature, fixed algorithm, required `exp`/`iat`/`sub`, then loads the user from the database; the whole `/users` router depends on it (deny by default) |
+| 4 | RBAC rule | `role` column (`member`/`admin`, default `member`), read from the database on each request; `require_admin` for listing users and changing roles; own-account-or-admin rule for user routes; `extra="forbid"` refuses a `role` field from clients; a `role` claim in a token is ignored |
+| 5 | CORS and secrets from the environment | exact origins from `CORS_ORIGINS` (`"*"` refused), only the used methods and headers, no credentials; `DATABASE_URL` and `JWT_SECRET_KEY` required (no defaults), `SecretStr`, key ≥ 32 characters; Alembic reads the URL from the same settings |
+| 6 | No sensitive data in responses or logs | response schemas without hashes; 422 errors without the rejected `input` (no echoed passwords); database errors answered generically, constraint logged server-side; audit log with ids and IPs only; `no-store`, `nosniff`, `frame-ancestors 'none'` headers |
+
+Not in the assignment, and left as next steps (see the notes): refresh tokens and logout/revocation, login rate limiting and lockout, MFA, HTTPS with HSTS at a reverse proxy, hiding the `server: uvicorn` header (`uvicorn --no-server-header`).
+
+## Hands-on results
+
+Run against `task_tracker_auth` on the Day 3 PostgreSQL container.
+
+| Check | Result |
+|-------|--------|
+| `uv run pytest -q` | 38 passed |
+| Newman, `postman/auth-api.postman_collection.json` | 24 requests, 47 assertions, 0 failed |
+| `ruff check` / `ruff format --check` | clean |
+| `alembic upgrade` / `downgrade -1` / `upgrade`, `alembic check` | works both ways; models match the database |
+| Server log after the Newman run | audit events for every action; no password, token, hash or email in it |
+
+Audit log from that run:
+
+```text
+INFO app.audit user_registered user=01a25d2f-dd71-...
+WARNING app integrity_error constraint=uq_users_email path=/auth/register
+WARNING app.audit login_failed ip=127.0.0.1
+INFO app.audit login_ok user=01a25d2f-dd71-... ip=127.0.0.1
+WARNING app.audit invalid_token reason=InvalidSignatureError ip=127.0.0.1
+WARNING app.audit access_denied user=01a25d2f-dd71-... reason=admin_only
+WARNING app.audit access_denied user=01a25d2f-dd71-... reason=other_account
+INFO app.audit role_changed by=01a25d2f-d2fc-... user=01a25d2f-dd71-... role=admin
+INFO app.audit user_deleted by=01a25d2f-d2fc-... user=01a25d2f-dd71-...
+```
 
 ## Notes
 
