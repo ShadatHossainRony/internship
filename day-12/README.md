@@ -12,7 +12,7 @@ The work is done step by step, and this README grows with it.
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | done: the first run on pull request #1 passed in 3 min 36 s ([§15](#15-the-github-actions-workflow)) |
-| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | in progress: browser → API done ([§16](#16-exercise-the-button-that-seems-to-work)) |
+| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | in progress: browser → API ([§16](#16-exercise-the-button-that-seems-to-work)) and slow endpoint ([§17](#17-exercise-the-endpoint-that-got-slow)) done |
 | 6 | Root-cause investigation of a feature broken by someone else | |
 
 ## Contents
@@ -41,6 +41,7 @@ The work is done step by step, and this README grows with it.
   15. [The GitHub Actions workflow](#15-the-github-actions-workflow)
 - **More debugging exercises**
   16. [Exercise: the button that seems to work](#16-exercise-the-button-that-seems-to-work)
+  17. [Exercise: the endpoint that got slow](#17-exercise-the-endpoint-that-got-slow)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -1056,6 +1057,161 @@ create with a taken email      → "Email already registered" under Email
 | Application → Cookies | `session` is httpOnly; the token can't be read from the page |
 | Sources | a breakpoint in `RoleToggle`'s `toggle()` after `await changeRole(…)` would show `result = {}` (not used here; the Network response showed the same) |
 | Server logs (Next.js, then FastAPI) | where the contradiction (`role_changed` and `404`) and the real error are |
+
+
+## 17. Exercise: the endpoint that got slow
+
+> *Backend → Database: an endpoint suddenly becomes slow. Identify whether the problem is application logic, database access, or an inefficient query.*
+
+**The setup.** The users table grew from 4 to **1,000,004 rows** (240 MB), with sign-up times spread over the past 11½ days, the way a real table fills up:
+
+```sql
+INSERT INTO users (email, username, full_name, password_hash, created_at, updated_at)
+SELECT 'bulk' || n || '@example.com', 'bulk' || n, 'Bulk User ' || n, 'not-a-real-hash',
+       now() - n * interval '1 second', now() - n * interval '1 second'
+FROM generate_series(1, 1000000) AS n;
+ANALYZE users;      -- 9.6 s
+```
+
+**The symptom**, from `curl` (three requests each; the API's own `X-Process-Time-Ms` header in brackets):
+
+| Endpoint | 4 users | 1,000,004 users |
+| --- | --- | --- |
+| `GET /api/v1/users` (page 1, 20 rows) | 4 ms (3.3) | **130 ms** (128.8, 138.2, 130.4) |
+| `GET /api/v1/users?skip=900000` | | **265 ms** (279.3, 258.5, 268.1) |
+| `GET /api/v1/users/me` | 3 ms (2.3) | 3 ms (2.6) |
+| `POST /api/v1/auth/login` | 74 ms (73.4) | 73 ms (73.0) |
+
+Only the list got slower; `me` and `login` didn't move. That already rules out "the server is overloaded" and "the database is slow in general".
+
+### Step 1: in the network, or in the server?
+
+Compare the time the client waited with the time the API says it worked. Here `curl`'s total and `X-Process-Time-Ms` differ by under 1 ms, so the time is spent **inside** the server, not on the way. (The header comes from `app/api/middleware.py`, which has timed every request since Day 8.)
+
+### Step 2: in Python, or in the database?
+
+PostgreSQL can log every statement slower than a threshold, with no change to the app:
+
+```sql
+ALTER SYSTEM SET log_min_duration_statement = '50ms';
+SELECT pg_reload_conf();
+```
+
+The same four requests again, with the server log next to them:
+
+```text
+/api/v1/users               x-process-time-ms: 126.0
+/api/v1/users?skip=900000   x-process-time-ms: 256.7
+/api/v1/users/me            x-process-time-ms: 2.6
+/api/v1/auth/login          x-process-time-ms: 73.7
+
+LOG:  duration: 121.076 ms  execute <unnamed>: SELECT users.id, users.email, … FROM users ORDER BY users.created_at LIMIT $1::INTEGER OFFSET $2::INTEGER
+DETAIL:  parameters: $1 = '20', $2 = '0'
+LOG:  duration: 252.222 ms  execute <unnamed>: SELECT users.id, users.email, … FROM users ORDER BY users.created_at LIMIT $1::INTEGER OFFSET $2::INTEGER
+DETAIL:  parameters: $1 = '20', $2 = '900000'
+```
+
+| Endpoint | Request | Slowest statement | The time is in |
+| --- | --- | --- | --- |
+| list, page 1 | 126.0 ms | 121.1 ms | **one query** (96%) |
+| list, deep page | 256.7 ms | 252.2 ms | **one query** (98%) |
+| login | 73.7 ms | none over 50 ms | **application logic** |
+
+Login is the counter-example: slow, but not in SQL. Profiling the password check alone settles it:
+
+```text
+verify_password: 71.3 ms per call
+  ncalls  tottime  cumtime  filename:lineno(function)
+       5    0.345    0.345  {built-in method _argon2_cffi_bindings._ffi.argon2_verify}
+```
+
+Argon2 is slow **on purpose** (Day 7): each guess at a password costs an attacker the same 70 ms. That is application logic that's fine as it is. The list query is the problem.
+
+### Step 3: what the query does, with `EXPLAIN (ANALYZE, BUFFERS)`
+
+`EXPLAIN` shows the plan PostgreSQL picked. `ANALYZE` actually runs it and adds real times and row counts, and `BUFFERS` adds the pages read:
+
+```text
+Limit  (actual time=134.130..136.793 rows=20 loops=1)
+  Buffers: shared hit=8569 read=8747
+  ->  Gather Merge  (actual time=134.129..136.790 rows=20 loops=1)
+        Workers Planned: 2   Workers Launched: 2
+        ->  Sort  (actual time=132.686..132.687 rows=20 loops=3)
+              Sort Key: created_at
+              Sort Method: top-N heapsort  Memory: 30kB
+              ->  Parallel Seq Scan on users  (actual time=0.018..40.304 rows=333335 loops=3)
+Execution Time: 136.848 ms
+```
+
+Read it from the bottom up:
+
+| Node | Meaning |
+| --- | --- |
+| `Parallel Seq Scan … rows=333335 loops=3` | three processes read the **whole table**: 3 × 333,335 = 1,000,005 rows |
+| `Buffers: shared hit=8569 read=8747` | 17,316 pages of 8 kB (135 MB), half of them not yet in memory |
+| `Sort … top-N heapsort  Memory: 30kB` | each process keeps only its 20 oldest rows. Cheap, but only after reading everything |
+| `Gather Merge`, `Limit … rows=20` | merge the three lists, return 20 |
+
+**There is no way to read users in `created_at` order without sorting the whole table**, because the only indexes are the primary key (`id`) and the unique `email`. The cost grows with the table, which is why it "suddenly" got slow: nothing changed in the code, only the data.
+
+Deep pages are worse:
+
+```text
+Sort  (actual time=155.566..189.803 rows=300271 loops=3)
+  Sort Method: external merge  Disk: 40608kB      (and 40272kB, 38600kB in the two workers)
+  Buffers: … temp read=13636 written=14973
+Execution Time: 307.401 ms
+```
+
+To skip 900,000 rows, PostgreSQL has to sort 900,020 of them. That doesn't fit in `work_mem` (4 MB by default), so the sort spills about 120 MB to temporary files on disk.
+
+### Fix
+
+An index on the sort order, plus `id` as a tie-breaker:
+
+```python
+# app/db/models.py, class User
+__table_args__ = (Index("ix_users_created_at_id", "created_at", "id"),)
+
+# app/repositories/user.py
+stmt = select(User).order_by(User.created_at, User.id).offset(skip).limit(limit)
+```
+
+- **The index** keeps `(created_at, id)` sorted, so PostgreSQL can read the first 20 entries and stop.
+- **`id` breaks ties.** Rows with the same `created_at` (same microsecond, or rows inserted in one transaction, where `now()` is the same) had no defined order, so a user could appear on two pages or on none. The new test `test_list_breaks_ties_by_id` creates three users with identical times. Without the tie-breaker it failed 4 runs out of 5; with it, 5 out of 5 pass.
+- **The migration builds the index `CONCURRENTLY`.** A plain `CREATE INDEX` blocks every write to `users` (sign-ups, role changes) until it is done. `CONCURRENTLY` takes longer, but writes continue. It can't run inside a transaction, so the migration uses Alembic's `autocommit_block()`. On the 1,000,004 rows it took about 1 second.
+
+The plan afterwards:
+
+```text
+Limit  (actual time=0.037..0.040 rows=20 loops=1)
+  Buffers: shared hit=4
+  ->  Index Scan using ix_users_created_at_id on users  (actual time=0.035..0.038 rows=20 loops=1)
+Execution Time: 0.086 ms
+```
+
+**4 pages instead of 17,316, 0.086 ms instead of 137 ms**, and the cost no longer grows with the table. The API went from ~130 ms to **~4 ms** for page 1, and page 1 no longer appears in the slow-statement log.
+
+### What the index can't fix: `OFFSET`
+
+| `?skip=900000` | Time | Why |
+| --- | --- | --- |
+| no index | 307 ms (`EXPLAIN`), ~265 ms (API) | sorts 900,020 rows, spills to disk |
+| with the index | 191 ms (`EXPLAIN`), ~130 ms (API) | no sort, but the index scan still reads 900,020 rows and throws away 900,000 |
+| **keyset**: `WHERE (created_at, id) > (<last row of the previous page>) ORDER BY created_at, id LIMIT 20` | **0.062 ms** | the index jumps straight to the starting point; **the same 20 rows** as `OFFSET 900000` (checked with `diff`) |
+
+`OFFSET n` always means "walk past n rows". Keyset pagination ("the 20 rows after this one") is the real fix for deep pages. It isn't built here, because it changes the API: `?skip=` becomes a cursor, and the Day 11 pager links to `?page=N`, so the pager would change too. For an admin list that people rarely page deep into, the index is enough.
+
+### A checklist for "this endpoint got slow"
+
+| # | Question | How |
+| --- | --- | --- |
+| 1 | Only this endpoint, or everything? | time a few endpoints; here `me` and `login` didn't change |
+| 2 | Network or server? | client total against `X-Process-Time-Ms` |
+| 3 | Python or SQL? | PostgreSQL's `log_min_duration_statement`, or SQLAlchemy's `echo=True` from the app's side. A **large number** of fast statements per request points to an N+1 loop in the code, a **single slow** one to the query |
+| 4 | Why is the query slow? | `EXPLAIN (ANALYZE, BUFFERS)` with the real parameters from the log: look for `Seq Scan` on big tables, `rows=` far larger than what's returned, `Sort … external merge  Disk`, estimated rows far from actual rows |
+| 5 | Fix and prove it | change one thing (index, query, data model), then the same `EXPLAIN` and the same timings |
+| 6 | Across all queries | the `pg_stat_statements` extension sums up time per query shape; this scratch database didn't have it enabled |
 
 ---
 
