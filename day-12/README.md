@@ -12,7 +12,7 @@ The work is done step by step, and this README grows with it.
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | done: the first run on pull request #1 passed in 3 min 36 s ([§15](#15-the-github-actions-workflow)) |
-| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | in progress: browser → API ([§16](#16-exercise-the-button-that-seems-to-work)) slow endpoint ([§17](#17-exercise-the-endpoint-that-got-slow)) and `git bisect` ([§18](#18-exercise-it-worked-yesterday)) done |
+| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | done: [§16](#16-exercise-the-button-that-seems-to-work)–[§19](#19-exercise-the-request-that-sometimes-times-out); two real fixes came out of it (an index for the user list, and uploads no longer hold a database connection) |
 | 6 | Root-cause investigation of a feature broken by someone else | |
 
 ## Contents
@@ -43,6 +43,7 @@ The work is done step by step, and this README grows with it.
   16. [Exercise: the button that seems to work](#16-exercise-the-button-that-seems-to-work)
   17. [Exercise: the endpoint that got slow](#17-exercise-the-endpoint-that-got-slow)
   18. [Exercise: it worked yesterday](#18-exercise-it-worked-yesterday)
+  19. [Exercise: the request that sometimes times out](#19-exercise-the-request-that-sometimes-times-out)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -100,7 +101,7 @@ The database has no published port. Use `sudo docker compose exec db psql -U app
 day-12/
 ├── compose.yaml                db, migrate, api, gcs, web; three networks; two volumes; four secrets
 ├── secrets/                    git-ignored: db_password, database_url, jwt_secret_key, gcs_signer.json
-├── debug/                      broken overrides, a patch and helpers for the exercises (§8, §9, §16, §18)
+├── debug/                      broken overrides, a patch, a slow proxy and helpers for the exercises (§8–§9, §16–§19)
 ├── scripts/                    make-secrets.sh, smoke-test.sh (also used by CI)
 ├── docs/                       screenshots
 ├── backend/                    the Day 9 API
@@ -662,17 +663,20 @@ Uploads go **through** the API, so nothing is stored before it has been checked 
 
 **Object names come from ids, never from the filename:** `users/<owner id>/<file id>`. A filename like `../../etc/passwd` or `index.html` can't overwrite anything or land somewhere unexpected. The real name is only stored in the row, and used as the download name.
 
-**One table row per file, written in this order:**
+**The bytes first, then the row.** This order was changed by [§19](#19-exercise-the-request-that-sometimes-times-out), which found a problem with the first version:
 
-1. `INSERT` the row and `flush()`: the database assigns the id, which names the object.
-2. Upload the bytes.
-3. `COMMIT`.
+1. Make the file's id in Python (`uuid.uuid4()`). It names the object: `users/<owner id>/<file id>`.
+2. End the transaction that loaded the user (`commit()`), so the request doesn't keep a pooled database connection while it waits for storage.
+3. Upload the bytes.
+4. `INSERT` the row and `COMMIT`.
 
 | Goes wrong at | Result |
 | --- | --- |
-| the upload (storage down) | 503; the request ends without a commit, so the row is rolled back |
-| the commit, after the upload | the object stays in the bucket without a row: an orphan. Rare (the `INSERT` already succeeded), and harmless to users, but it costs storage. A lifecycle rule or a cleanup job would remove such objects |
+| the upload (storage down or too slow) | 503; no row was written, so there is nothing to roll back |
+| the `INSERT` or `COMMIT`, after the upload | the object stays in the bucket without a row: an orphan. Rare (the database would have to fail in the moment after the upload), and harmless to users, but it costs storage. A lifecycle rule or a cleanup job would remove such objects |
 | later: the user is deleted | `ON DELETE CASCADE` removes the rows. The objects stay under `users/<id>/`, and a real deletion would also delete that prefix |
+
+The first version wrote the row first (`flush()`, so the database could assign a `uuidv7()` id), then uploaded, then committed. That kept the transaction, and its connection, open during the upload. [§19](#19-exercise-the-request-that-sometimes-times-out) shows what that does under load.
 
 ## 11. Signed URLs, and who signs them
 
@@ -1352,6 +1356,138 @@ It copies the change as a new commit (`9d4dc04`, a new hash), leaving the broken
 - **Every commit was testable.** Small commits that each pass the tests are what make bisect fast and its answer trustworthy. A commit that mixes ten unrelated changes would still be found, but then you'd have to search inside it.
 - **There was a test for the behaviour.** Without one, bisect still works by hand: `git bisect good` and `git bisect bad` after checking each commit yourself, for example in the browser.
 - **`git bisect skip`** (or exit code 125) steps over commits that can't be tested. `git bisect log` records the session so it can be repeated.
+
+
+## 19. Exercise: the request that sometimes times out
+
+> *Intermittent bug: a request occasionally fails with a timeout. Gather evidence and narrow down the possible causes instead of randomly changing code.*
+
+**The setup.** Cloud storage is usually fast, but now and then a request takes seconds: a busy region, a retry inside Google, a slow network path. `debug/slow-proxy.py` imitates that. It sits in front of the emulator and holds back a share of the requests:
+
+```bash
+python debug/slow-proxy.py 4450 4443 6 0.3     # listen on 4450, forward to 4443, delay 30% of requests by 6 s
+```
+
+The local API (`uvicorn --port 8001`) uses it as its storage (`STORAGE_EMULATOR_HOST=http://localhost:4450`). A load script then ran three things at once, all timestamped:
+
+| Part | Does |
+| --- | --- |
+| 25 uploaders | `POST /api/v1/files` with a small file, in a loop |
+| the **canary** | `GET /api/v1/users/me` every 250 ms with a **5 s timeout**, the same as the frontend's `AbortSignal.timeout(5000)` |
+| a sampler | twice a second: what each database connection is doing, from `pg_stat_activity` |
+
+The canary stands for "any user doing anything". It doesn't touch files at all.
+
+### The symptom
+
+| Run (30 s) | Canary requests | Timed out | Median | p95 | Max |
+| --- | --- | --- | --- | --- | --- |
+| no uploads (baseline, 8 s) | 32 | 0 | 10 ms | 12 ms | 12 ms |
+| 25 uploaders, 30% of storage requests delayed **3 s** | 26 | 0 | 206 ms | 2,841 ms | 2,873 ms |
+| 25 uploaders, 30% delayed **6 s** | 18 | **5 (28%)** | 234 ms | 994 ms | **> 5 s** |
+
+With 6-second hiccups in storage, every fourth `/users/me` timed out, and in the browser that's "The API took too long to answer." (Day 11). The canary also made far fewer requests, because each one waited.
+
+### Gathering evidence, one hypothesis at a time
+
+| # | Hypothesis | Evidence | Verdict |
+| --- | --- | --- | --- |
+| 1 | a slow query | PostgreSQL's `log_min_duration_statement = 50ms` ([§17](#17-exercise-the-endpoint-that-got-slow)) logged **0** statements during the run | no |
+| 2 | waiting for row locks | the sampler counted **0** connections with `wait_event_type = 'Lock'` | no |
+| 3 | the API is busy computing | the canary's `X-Process-Time-Ms` equals its whole wait (max 2,871 ms), and **no** database connection was `active`. The server was waiting, not working | no |
+| 4 | **the connection pool is empty** | **15 of 15** connections were `idle in transaction` in every sample. 15 is exactly SQLAlchemy's pool: `pool_size=5` + `max_overflow=10`. A request that finds none free waits for up to 30 s (`pool_timeout`) | **yes** |
+
+The timeline of the 3-second run makes the last row obvious:
+
+```text
+sec uploads in flight canary: ok/timeout canary max   pg connections: idle-in-tx / active / idle / lock-waits
+  0                25                3/0     2710ms     14 /   0 /   1 /   0
+  1                25                0/0        0ms     15 /   0 /   0 /   0
+  2                25                0/0        0ms     15 /   0 /   0 /   0
+  3                25                3/0     2782ms     15 /   0 /   0 /   0
+  …
+```
+
+**Who holds them?** `pg_stat_activity` keeps the last statement of each connection. A snapshot in the middle of a run:
+
+```text
+        state        |  wait  | tx_open_s |                             last_statement
+---------------------+--------+-----------+------------------------------------------------------------------------
+ idle in transaction | Client |       1.5 | INSERT INTO files (owner_id, filename, content_type, size) VALUES ($1:
+ idle in transaction | Client |       1.3 | INSERT INTO files (owner_id, filename, content_type, size) VALUES ($1:
+ …                     (15 rows, all the same)
+```
+
+- `idle in transaction`: a transaction is open, but the connection isn't running anything.
+- `wait = Client`: PostgreSQL is waiting for the **application** to send the next command.
+- `INSERT INTO files`: the `flush()` in `FileService.upload`.
+
+So all 15 connections were in the gap between the upload's `INSERT` and its `COMMIT`, which is exactly where the code waits for storage.
+
+### Root cause
+
+```python
+self.files.add(file)
+self.db.flush()                                            # INSERT; the transaction stays open
+self.storage.upload(file.object_name, data, content_type)  # 0.04 s usually, 6 s sometimes
+self.db.commit()                                           # only now is the connection free again
+```
+
+Each upload holds a pooled connection for as long as storage takes. A handful of slow uploads hold all 15, and from then on **every** request that needs the database queues behind them, including `/users/me`. That's why it's intermittent and why it shows up somewhere else:
+
+- it needs **several slow storage calls at the same time**. Without load, or with fast storage, it never happens;
+- the request that times out (`/users/me`) **isn't** the one that causes it (`POST /files`).
+
+### Fix: never hold a connection across a slow network call
+
+```python
+file = StoredFile(id=uuid.uuid4(), owner_id=actor.id, …)   # the id comes from Python now
+self.db.commit()           # ends the transaction that loaded the user: the connection goes back
+self.storage.upload(file.object_name, data, content_type)
+self.files.add(file)       # only a stored file gets a row
+self.db.commit()
+```
+
+- **The id is made in Python** so the object can be named before any `INSERT`. Python 3.12 has no `uuid7()` (it arrives in 3.14), so file ids are random v4 UUIDs instead of the database's time-ordered `uuidv7()`. The file list is sorted by `created_at`, so nothing depends on the order of ids.
+- **`commit()` before the upload** commits nothing; it ends the read transaction that `get_current_user` started, and SQLAlchemy returns the connection to the pool.
+- **A failed upload now writes nothing**, instead of relying on a rollback.
+- The service test `test_upload_stores_the_bytes_before_writing_the_row` pins the order down: it records `commit → upload → commit`, and the number of rows at each step (0, 0, 1).
+
+**The same load after the fix:**
+
+| 25 uploaders, 30% of storage requests delayed 6 s | Before | After |
+| --- | --- | --- |
+| canary requests in 30 s | 18 | **119** |
+| canary timeouts | 5 (28%) | **0** |
+| canary median / p95 / max | 234 ms / 994 ms / > 5 s | **10 ms / 20 ms / 64 ms** |
+| connections `idle in transaction` | 15, all the time | **0** after the first second |
+| uploads stored | 265 | **469** |
+
+The slow uploads are still slow (max 6.1 s: storage really was delayed), but now only the person uploading waits.
+
+### Fixes that would only have moved the problem
+
+| Change | Why it's not the fix |
+| --- | --- |
+| a bigger pool (`pool_size=50`) | more connections to hold while waiting. Every API instance also needs its own, and PostgreSQL allows 100 in total by default |
+| a longer timeout in the frontend | the page still hangs, just for longer |
+| retrying in the frontend | more requests join the same queue |
+| more server threads | more requests waiting for the same 15 connections |
+
+### Lessons
+
+- **"Sometimes" is a measurement problem first.** One request proves nothing. Run the load, keep timestamps on everything, and compare distributions (median, p95, max, timeouts) before and after each change, changing one thing at a time.
+- **Look where the waiting is.** `pg_stat_activity` showed what every connection was doing and its last statement. `idle in transaction` with `wait = Client` almost always means "the application holds a transaction open while doing something else".
+- **Keep transactions short, and never make network calls inside them**: storage, email, payment APIs, other services. PostgreSQL's `idle_in_transaction_session_timeout` can enforce a limit as a safety net.
+- **Every layer has its own timeout**: the frontend's 5 s, the pool's 30 s, storage's 10 s ([§11](#11-signed-urls-and-who-signs-them)). The user sees the shortest one, which is often not where the problem is.
+
+Other intermittent failures from this day, with the same pattern ("sometimes" had a precise cause):
+
+| Where | Looked like | Cause |
+| --- | --- | --- |
+| `test_users_list_only_their_own_files` ([Checks](#checks-so-far)) | the test failed about half the time | `now()` is the transaction's start time, and the tie was broken by random ids |
+| the first Cloud Run port test ([§9.1](#91-cloud-runs-container-contract)) | even the correct container "failed" | a fixed `sleep 5` raced against the container's start |
+| the user list with tied times ([§17](#17-exercise-the-endpoint-that-got-slow)) | a user could show up on two pages | no tie-breaker in `ORDER BY` |
 
 ---
 
