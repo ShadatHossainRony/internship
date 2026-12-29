@@ -9,7 +9,7 @@ The work is done step by step, and this README grows with it.
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Docker: two Dockerfiles, a Compose file with networks, a volume and secrets | done: stack healthy, Day 11 browser test 37 / 37 against the containers |
-| 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | next |
+| 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | |
 | 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | |
@@ -20,7 +20,7 @@ The work is done step by step, and this README grows with it.
 - [Run it with Docker](#run-it-with-docker)
 - [Project structure](#project-structure)
 - [What changed from Day 9 and Day 11](#what-changed-from-day-9-and-day-11)
-- **Part 2: Docker**
+- **Docker**
   1. [Images and the two Dockerfiles](#1-images-and-the-two-dockerfiles)
   2. [The Compose file: four services](#2-the-compose-file-four-services)
   3. [Networks: who can reach whom](#3-networks-who-can-reach-whom)
@@ -28,6 +28,9 @@ The work is done step by step, and this README grows with it.
   5. [Build arguments, environment variables and secrets](#5-build-arguments-environment-variables-and-secrets)
   6. [Health checks, start order and restarts](#6-health-checks-start-order-and-restarts)
   7. [Everyday commands](#7-everyday-commands)
+- **Debugging exercises**
+  8. [Exercise: the container that keeps restarting](#8-exercise-the-container-that-keeps-restarting)
+  9. [Exercise: a Cloud Run deployment that returns 5xx](#9-exercise-a-cloud-run-deployment-that-returns-5xx)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -104,7 +107,7 @@ The application code is the same. Only these changed:
 
 ---
 
-# Part 2: Docker
+# Docker
 
 ## 1. Images and the two Dockerfiles
 
@@ -192,6 +195,8 @@ It is mounted at `/var/lib/postgresql`, **not** `/var/lib/postgresql/data`. The 
 | Permissions | set up by the image | your folder's owner must match the container user |
 | Good for | database files | source code for live reload, config files |
 
+**Checked:** after `docker compose down` and `up -d`, the new `migrate` container printed only `Context impl PostgresqlImpl.` and `Will assume transactional DDL.`, with no `Running upgrade` lines, because the tables were still there. The test admin could still log in, was still an admin, and the API still listed all 14 test users.
+
 ## 5. Build arguments, environment variables and secrets
 
 Configuration comes in three kinds, and each goes in a different place:
@@ -248,6 +253,338 @@ db           healthy (pg_isready answers)
 | `docker compose down` | stop and remove containers and networks; keep the volume |
 | `docker compose down -v` | ...and delete the database volume |
 | `docker image ls 'user-admin-*'` | the two built images and their sizes |
+
+---
+
+# Debugging exercises
+
+## 8. Exercise: the container that keeps restarting
+
+> *An application works locally but the container keeps restarting. Use logs, inspect, environment variables, and exec to identify the issue.*
+
+**The setup.** `debug/restart-loop.yaml` adds one line to the API service. It's the kind of change someone makes after copying their local `.env` into the Compose file:
+
+```yaml
+services:
+  api:
+    environment:
+      DATABASE_URL: postgresql+psycopg://app@localhost:5432/task_tracker_auth
+```
+
+On the host this URL works, because a local PostgreSQL listens on `localhost:5432`. It was applied while the database container was healthy:
+
+```bash
+docker compose -f compose.yaml -f debug/restart-loop.yaml up -d --no-deps api
+```
+
+The second `-f` merges the override into `compose.yaml`, and `--no-deps` recreates only the API. Everything below was captured 30 seconds later.
+
+### Step 1: the symptom
+
+```text
+$ docker compose ps
+NAME               STATUS                         PORTS
+user-admin-api-1   Restarting (3) 7 seconds ago
+user-admin-db-1    Up 43 seconds (healthy)        5432/tcp
+user-admin-web-1   Up 31 seconds (healthy)        127.0.0.1:3000->3000/tcp
+```
+
+- `Restarting (3)`: the number is the **exit code** of the last run.
+- A single `ps` can be misleading. In an earlier attempt, the same broken container happened to be caught between two crashes and showed `Up Less than a second (health: starting)`. The restart count ([Step 3](#step-3-how-it-dies-and-how-often)) is more reliable.
+- `web` says **healthy** while the API is down, because its health check only loads `/login`, which doesn't call the API. A health check only proves what it checks.
+
+### Step 2: the logs, read from the bottom up
+
+```text
+$ docker compose logs --no-color --tail 12 api
+sqlalchemy.exc.OperationalError: (psycopg.OperationalError) connection failed: connection to server at "127.0.0.1", port 5432 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+Multiple connection attempts failed. All failures were:
+- host: 'localhost', port: 5432, hostaddr: '::1': connection failed: connection to server at "::1", port 5432 failed: Connection refused
+- host: 'localhost', port: 5432, hostaddr: '127.0.0.1': connection failed: connection to server at "127.0.0.1", port 5432 failed: Connection refused
+(Background on this error at: https://sqlalche.me/e/20/e3q8)
+
+ERROR:    Application startup failed. Exiting.
+```
+
+- The **last line** is the outcome: uvicorn gave up during startup.
+- The **exception** is the reason: nothing accepts connections on port 5432 at `localhost`. psycopg tried both addresses `localhost` resolves to, IPv6 `::1` and IPv4 `127.0.0.1`.
+- "Connection **refused**" means the address answered but nothing listens on that port. It differs from a timeout (no answer at all) and from "could not translate host name" (DNS failed).
+
+The crash happens at startup because `app/main.py` checks the database before serving the first request. Without that check, the API would come up "healthy" (`/health` doesn't touch the database) and fail every real request with a 500, which is much harder to notice.
+
+### Step 3: how it dies, and how often
+
+```text
+$ docker inspect user-admin-api-1 --format 'status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}'
+status=restarting exit=3 restarts=8
+```
+
+Exit code 3 is uvicorn's `STARTUP_FAILURE` (from `uvicorn/config.py`): the app's lifespan raised an exception. `docker events` lists each death with its time and exit code (labels shortened):
+
+```text
+$ docker events --since 40s --until "$(date +%s)" --filter container=user-admin-api-1 --filter event=die
+00:34:32.97 container die 1c2a0734… (…project.config_files=…/compose.yaml, execDuration=6, exitCode=0, …)
+00:34:34.41 container die 26166757… (…project.config_files=…/compose.yaml,…/debug/restart-loop.yaml, execDuration=1, exitCode=3, …)
+00:34:35.82 container die 26166757… (… exitCode=3 …)
+…six more…
+00:34:56.27 container die 26166757… (… exitCode=3 …)
+```
+
+- The first line is the **healthy** API being replaced. It exited with **0**, because `exec` in the Dockerfile's `CMD` lets uvicorn receive `SIGTERM` and shut down cleanly.
+- The `com.docker.compose.project.config_files` label records which files created a container. The healthy one came from `compose.yaml` alone; the broken one from `compose.yaml` **and** `debug/restart-loop.yaml`. On a real machine, this label answers "who changed what?". `docker compose config api` prints the merged result.
+
+The times show Docker's restart delay at work:
+
+| Death | Time | Gap since the last one | = about 1.3 s of startup + Docker's delay |
+| --- | --- | --- | --- |
+| 1 | 00:34:34.41 | | |
+| 2 | 00:34:35.82 | 1.41 s | 0.1 s |
+| 3 | 00:34:37.38 | 1.55 s | 0.2 s |
+| 4 | 00:34:39.09 | 1.71 s | 0.4 s |
+| 5 | 00:34:41.20 | 2.11 s | 0.8 s |
+| 6 | 00:34:44.10 | 2.90 s | 1.6 s |
+| 7 | 00:34:48.57 | 4.46 s | 3.2 s |
+| 8 | 00:34:56.27 | 7.70 s | 6.4 s |
+
+Docker's documentation describes exactly this: the delay starts at 100 ms and doubles before each restart, up to 1 minute, and resets to 100 ms once a container stays up for 10 seconds. The ninth restart was due 12.8 s later, which is why `ps` said `Restarting (3) 7 seconds ago`.
+
+### Step 4: `exec` doesn't work, so `run` a twin
+
+```text
+$ docker compose exec -T api true
+Error response from daemon: Container 26166757… is restarting, wait until the container is running
+```
+
+You can't get into a container that dies every second. `docker compose run` starts a **new** container from the same service definition: same image, environment, secrets and networks, but with your command instead of uvicorn. `debug/check-db.sh` is fed through stdin, so nothing has to be quoted:
+
+```text
+$ docker compose -f compose.yaml -f debug/restart-loop.yaml run --rm --no-deps -T api sh < debug/check-db.sh
+env DATABASE_URL:    postgresql+psycopg://app@localhost:5432/task_tracker_auth
+secret database_url: postgresql+psycopg://app:***@db:5432/task_tracker_auth
+::1             localhost ip6-localhost ip6-loopback
+172.18.0.2      db
+localhost:5432 ConnectionRefusedError(111, 'Connection refused')
+db:5432 reachable
+```
+
+The script masks the password before printing the secret.
+
+### Root cause
+
+Two facts together:
+
+1. **Inside a container, `localhost` is the container itself**, not the machine running Docker. Nothing listens on port 5432 in the API container. The database is a different container, reachable by its service name `db` (here `172.18.0.2` on the `backend` network).
+2. **The correct URL was there all along**, in `/run/secrets/database_url`, but an **environment variable wins over a secret file**. pydantic-settings reads, in order: values passed in code, environment variables, the `.env` file, the secrets folder, then defaults. The added line silently replaced the right value.
+
+"It works locally" is true: on the host, `localhost:5432` really is a PostgreSQL server. The same text points somewhere else inside a container.
+
+**Workarounds that would hide the symptom without fixing anything:**
+
+- `restart: "no"` stops the loop, not the bug.
+- Retrying the database longer at startup would retry forever.
+- Removing the startup check would trade the restart loop for a "healthy" API that answers every request with a 500.
+- Publishing the database on the host and using `host.docker.internal` would make it work, by sending container traffic out through the host. It also exposes the database port, which the networks were designed to avoid ([§3](#3-networks-who-can-reach-whom)).
+
+### Fix
+
+Delete the line, so the secret file is the only place the URL comes from, and recreate the API from `compose.yaml` alone:
+
+```text
+$ docker compose up -d --no-deps api
+$ docker compose ps
+user-admin-api-1   Up 15 seconds (healthy)   127.0.0.1:8000->8000/tcp
+$ docker inspect user-admin-api-1 --format 'status={{.State.Status}} restarts={{.RestartCount}} health={{.State.Health.Status}}'
+status=running restarts=0 health=healthy
+$ curl -s localhost:8000/health
+{"status":"ok","app":"User API"}
+```
+
+### A checklist for any restarting container
+
+| # | Command | Answers |
+| --- | --- | --- |
+| 1 | `docker compose ps -a` | Is it `Restarting (code)`, `Exited (code)` or `unhealthy`? |
+| 2 | `docker compose logs --tail 50 <service>` | What did it print before dying? Read from the bottom up |
+| 3 | `docker inspect <container> --format '{{.State.ExitCode}} {{.RestartCount}}'` | How does it end, and how often? |
+| 4 | `docker events --filter container=<container> --filter event=die` | When did each run end, with which exit code, from which config files? |
+| 5 | `docker compose config <service>` | What Compose really uses after merging files, variables and overrides |
+| 6 | `docker compose run --rm --no-deps <service> sh` | A shell with the identical setup, when `exec` isn't possible |
+| 7 | `getent hosts <name>`, a socket test | Is it DNS, a refused connection, or a timeout? |
+
+**Common exit codes:**
+
+| Code | Usually means |
+| --- | --- |
+| 0 | a normal exit, e.g. after `SIGTERM` was handled |
+| 1 | an uncaught exception, e.g. a missing setting when the app is imported |
+| 3 | uvicorn: the application's startup failed |
+| 125 | Docker itself couldn't create or start the container |
+| 126 | the command exists but isn't executable |
+| 127 | the command wasn't found |
+| 137 | killed with `SIGKILL` (128 + 9): out of memory, or `docker stop` ran out of patience |
+| 143 | terminated by `SIGTERM` (128 + 15) without handling it |
+
+## 9. Exercise: a Cloud Run deployment that returns 5xx
+
+> *A Cloud Run deployment returns 5xx errors. Trace the issue through revision logs, health checks, configuration, and application startup.*
+
+Nothing is deployed to Google Cloud yet (that comes at the end, with a real project). Cloud Run runs ordinary container images, though, so each failure below was reproduced by running **the same image** the way Cloud Run runs it. [§9.4](#94-the-same-investigation-on-cloud-run) maps each local command to its Cloud Run counterpart.
+
+### 9.1 Cloud Run's container contract
+
+Cloud Run's container contract says the container must listen on **`0.0.0.0`**, never `127.0.0.1`, on the port in the **`PORT`** variable (8080 unless configured). Shutdown is a **`SIGTERM`**, then a **`SIGKILL`** 10 seconds later. Each rule was broken on purpose, with extra copies of the API started next to the stack:
+
+```bash
+docker compose run -d --no-deps --name cr-fixed -e PORT=8081 -p 127.0.0.1:8081:8081 \
+  api uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+`-e PORT=...` plays Cloud Run's part. Each case was tested only after its log said `Uvicorn running`:
+
+| Case | `PORT` | Command | Ready after | `curl` to `PORT` from outside | The log says |
+| --- | --- | --- | --- | --- | --- |
+| A1: the Dockerfile's `CMD` | 8080 | (default) | 1.1 s | **200** `{"status":"ok","app":"User API"}` | `Uvicorn running on http://0.0.0.0:8080` |
+| A2: hard-coded port | 8081 | `uvicorn ... --port 8000` | 1.2 s | `curl: (56) Recv failure: Connection reset by peer` | `Uvicorn running on http://0.0.0.0:8000` |
+| A3: listens on loopback | 8082 | `uvicorn ... --host 127.0.0.1 --port 8082` | 1.2 s | `curl: (56) Recv failure: Connection reset by peer` | `Uvicorn running on http://127.0.0.1:8082` |
+| A4: no secrets | 8080 | `docker run --rm -e PORT=8080 user-admin-api:dev` | never, **exit 1** | - | `ValidationError: 2 validation errors for Settings`, `database_url Field required`, `jwt_secret_key Field required` |
+
+- **In A2 and A3 the app itself is fine.** Inside the containers, `urlopen('http://127.0.0.1:8000/health')` (A2) and `urlopen('http://127.0.0.1:8082/health')` (A3) both returned `{"status":"ok"}`. The app just listens somewhere other than where the traffic arrives. That's why its own logs look perfectly normal.
+- **A "reset", not "refused":** Docker's port forwarder accepted the connection on the host, found nothing listening behind it in the container, and closed it.
+- **On Cloud Run**, A2 and A3 never pass the default TCP startup probe, and the deployment stops with: *"Revision REVISION_NAME is not ready and cannot serve traffic. The user provided container failed to start and listen on port defined by PORT=8080 environment variable within the allocated timeout."* The new revision never receives traffic. If an older revision exists, it keeps serving.
+- **A4** is what a missing secret looks like: the settings fail while the app is imported, before uvicorn even listens. On Cloud Run the usual causes are a secret that isn't attached to the service, a misspelled variable name, or a service account without permission to read the secret.
+
+**The first attempt at this test was wrong.** It waited a fixed 5 seconds before calling `curl`, and even the correct container A1 "failed", with not a single log line yet. Waiting for a **condition** (the `Uvicorn running` line) instead of a **duration** made every result unambiguous. It's the same principle as health checks and `depends_on: condition`, and it comes back in the intermittent-failure exercise: a fixed sleep is a race.
+
+**Shutdown (A5).** A second container started uvicorn through a shell that stays process 1, `sh -c 'uvicorn ...; echo "uvicorn exited"'`, and both were stopped with `docker stop`:
+
+| | A1: `CMD` with `exec` | A5: shell without `exec` |
+| --- | --- | --- |
+| Process 1 (`/proc/1/cmdline`) | `/app/.venv/bin/python /app/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8080` | `sh -c uvicorn app.main:app --host 0.0.0.0 --port 8000; echo "uvicorn exited"` |
+| `docker stop` took | **0.5 s** | **10.1 s** |
+| Exit code | **0** | **137** (128 + 9, `SIGKILL`) |
+| Last log lines | `Waiting for application shutdown.` → `app shutdown app=User API` → `Application shutdown complete.` → `Finished server process [1]` | nothing after startup: uvicorn was never told to stop |
+
+`docker stop` sends `SIGTERM` to process 1, waits 10 seconds, then sends `SIGKILL`. Linux treats process 1 specially: a signal it has no handler for is ignored. `sh` doesn't pass `SIGTERM` on to its child, so uvicorn never heard about it. Its shutdown code (closing the database pool) never ran, and requests in progress would have been cut off. Cloud Run does exactly the same: `SIGTERM`, 10 seconds, `SIGKILL`. The fix is the `exec` in the Dockerfile's `CMD`, the exec form `["uvicorn", ...]`, or a small init process (`docker run --init`).
+
+### 9.2 Healthy, but every request is a 500
+
+The API was running and healthy. Then the database was stopped:
+
+```text
+$ login with a wrong password (before)
+{"detail":"Incorrect email or password"} [401]
+
+$ docker compose stop db
+
+$ login with a wrong password
+{"detail":"Internal server error"} [500]
+$ curl localhost:8000/health
+{"status":"ok","app":"User API"}
+$ docker compose ps
+user-admin-api-1   Up 44 minutes (healthy)   127.0.0.1:8000->8000/tcp
+user-admin-web-1   Up 44 minutes (healthy)   127.0.0.1:3000->3000/tcp
+```
+
+Everything a dashboard shows is green: the container is up, its health check passes, `/health` answers 200. Yet every request that touches the database fails. That is the most common shape of "the deployment returns 5xx": the **platform** is fine, and the **app** fails per request. Two more details:
+
+- `db` is simply **missing** from `ps`. A stopped container is only listed with `ps -a`, so "not in the list" is itself a clue.
+- The client gets a generic `Internal server error`. Day 8's error handler keeps details out of the response on purpose, so **the reason is only in the log**:
+
+```text
+$ docker compose logs --tail 14 api
+  File "/app/.venv/lib/python3.12/site-packages/psycopg/_conninfo_attempts.py", line 55, in conninfo_attempts
+    raise last_exc
+sqlalchemy.exc.OperationalError: (psycopg.OperationalError) failed to resolve host 'db': [Errno -3] Temporary failure in name resolution
+INFO:     172.19.0.1:33138 - "GET /health HTTP/1.1" 200 OK
+```
+
+The error is a **DNS failure**, not a timeout: a stopped container is removed from the network's DNS, so `db` no longer resolves and the request fails at once. A database that is up but unreachable (a firewall, say) would show up as a slow timeout instead. The `/health` line comes from `172.19.0.1`, the `frontend` network's gateway, because requests from the host arrive through the published port.
+
+**Recovery.** After `docker compose start db` and 8 seconds:
+
+```text
+$ login with a wrong password, after the restart (1), (2), (3)
+{"detail":"Incorrect email or password"} [401]
+{"detail":"Incorrect email or password"} [401]
+{"detail":"Incorrect email or password"} [401]
+```
+
+Not even the first request failed. The pooled connections died with the database, and `pool_pre_ping=True` in `app/db/session.py` tests each pooled connection before using it and replaces dead ones. Without it, the first request after a restart would be handed a dead connection and typically fail with an error like "server closed the connection unexpectedly" (not tested here): an intermittent 500 that is hard to reproduce.
+
+**Lesson:** `/health` checks only that the process answers (liveness). Whether to also check the database in a **readiness** check is a trade-off. Cloud Run would then stop sending traffic to an instance whose database is down, but a short database outage would also mark every instance unhealthy at once. Either way, a 5xx with a healthy container means **read the application log**.
+
+### 9.3 A health check that can never pass
+
+`debug/bad-healthcheck.yaml` points the API's health check at `/healthz`, a path the API doesn't have:
+
+```text
+$ docker compose -f compose.yaml -f debug/bad-healthcheck.yaml up -d --no-deps api
+$ sleep 35
+$ docker compose ps
+user-admin-api-1   Up 35 seconds (unhealthy)   127.0.0.1:8000->8000/tcp
+```
+
+`docker inspect` keeps the last five probe results, with their output:
+
+```text
+$ docker inspect user-admin-api-1 --format '{{json .State.Health}}'   (summarised)
+status: unhealthy | failing streak: 6
+01:19:24 exit 1 | urllib.error.HTTPError: HTTP Error 404: Not Found
+01:19:29 exit 1 | urllib.error.HTTPError: HTTP Error 404: Not Found
+01:19:34 exit 1 | urllib.error.HTTPError: HTTP Error 404: Not Found
+01:19:40 exit 1 | urllib.error.HTTPError: HTTP Error 404: Not Found
+01:19:45 exit 1 | urllib.error.HTTPError: HTTP Error 404: Not Found
+
+$ curl localhost:8000/health
+{"status":"ok","app":"User API"}
+```
+
+The app works; **the check is wrong**. The probe output says exactly why: a 404 on the path it calls. The consequences are real, though, because `web` waits for a healthy API:
+
+```text
+$ docker compose stop web
+$ docker compose -f compose.yaml -f debug/bad-healthcheck.yaml up -d --no-recreate web
+ Container user-admin-api-1 Error dependency api failed to start
+ Container user-admin-web-1 not started: condition "service_healthy" of service "api" not met
+dependency failed to start: container user-admin-api-1 is unhealthy
+```
+
+Going back to `compose.yaml` recreated the API with the right check (`status: healthy | failing streak: 0`), and `web` started.
+
+**On Cloud Run** the same mistake hurts more. Docker only **reports** "unhealthy"; Cloud Run **acts** on probes:
+
+| Probe | Cloud Run's reaction when it fails |
+| --- | --- |
+| Startup (default: a TCP check on `PORT`, `timeoutSeconds: 240`, `periodSeconds: 240`, `failureThreshold: 1`) | the instance never gets traffic; a new revision fails to deploy |
+| Liveness (only if configured) | the container is killed with `SIGKILL`; requests still in progress get **503**; a new instance starts |
+
+### 9.4 The same investigation on Cloud Run
+
+Cloud Run keeps every deployment as a **revision**, and routes traffic to revisions. Each local step has a direct counterpart (`SERVICE`, `REGION` and `REVISION` are placeholders):
+
+| Question | Locally | On Cloud Run |
+| --- | --- | --- |
+| What is running, and is it ready? | `docker compose ps` | `gcloud run revisions list --service SERVICE --region REGION`: one line per revision, ready or not |
+| Why isn't it ready? | `docker inspect` (state, health) | `gcloud run revisions describe REVISION --region REGION`: the conditions hold the failure message |
+| What did the app print? | `docker compose logs api` | `gcloud run services logs read SERVICE --region REGION --limit 50` |
+| Only the errors | `logs \| grep ERROR` | `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="SERVICE" AND severity>=ERROR' --freshness 1h` |
+| Which requests failed? | the uvicorn access log | `gcloud logging read 'resource.type="cloud_run_revision" AND httpRequest.status>=500' --freshness 1h` |
+| Which settings does it really use? | `docker compose config api` | `gcloud run services describe SERVICE --region REGION`: image, env vars, secret references, probes, limits |
+| Health checks | `.State.Health` in `docker inspect` | the startup and liveness probes of the revision; probe failures are written to the revision's log |
+| Back to the last good version | `docker compose up -d` with the old image | `gcloud run services update-traffic SERVICE --region REGION --to-revisions GOOD_REVISION=100` |
+| Reproduce it | - | `docker run -e PORT=8080 -p 127.0.0.1:8080:8080 IMAGE` with the same variables, as in [§9.1](#91-cloud-runs-container-contract) |
+
+**Which kind of 5xx, which cause:**
+
+| Seen | Usually | Look at |
+| --- | --- | --- |
+| Deployment fails, the new revision is "not ready", the old one keeps serving | the container never listens on `0.0.0.0:$PORT` (A2, A3), or crashes at startup (A4) | the revision's conditions and its first log lines |
+| **500** from a ready revision | the app raised an exception ([§9.2](#92-healthy-but-every-request-is-a-500)) | the application log; the stack trace is there, not in the response |
+| **503** | no healthy instance could take the request: crashes, a failed liveness probe, or a container killed for using too much memory (the log says `Memory limit of ... exceeded`) | crash and probe messages in the revision log |
+| **504** | the request took longer than the service's request timeout (5 minutes by default) | request latency in the request log; a slow query or a stuck call to another service |
+
+**The order that works:** look at **which revision** serves and whether it is ready, then its **startup log**, then **configuration** (variables, secrets, probes), and only then the code. Most "Cloud Run returns 5xx" incidents end at one of the first three.
 
 ---
 

@@ -1,0 +1,5 @@
+# The DATABASE_URL from a local .env, pasted into the Compose file.
+services:
+  api:
+    environment:
+      DATABASE_URL: postgresql+psycopg://app@localhost:5432/task_tracker_auth
