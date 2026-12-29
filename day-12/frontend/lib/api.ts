@@ -1,7 +1,7 @@
 import "server-only";
 import { log } from "@/lib/log";
 import { getToken } from "@/lib/session";
-import type { FieldErrors, NewUser, Role, Token, User } from "@/lib/types";
+import type { FieldErrors, FileInfo, FileUrl, NewUser, Role, Token, User } from "@/lib/types";
 
 const BASE_URL = `${process.env.API_URL ?? "http://localhost:8000"}/api/v1`;
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -30,7 +30,7 @@ function toApiError(status: number, detail: unknown) {
   return new ApiError(status, typeof detail === "string" ? detail : `The API answered ${status}.`);
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, timeoutMs = 5000): Promise<T> {
   const method = init.method ?? "GET";
   const token = await getToken();
   const headers = new Headers(init.headers);
@@ -42,7 +42,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       ...init,
       headers,
       cache: "no-store",
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     const timedOut = error instanceof Error && error.name === "TimeoutError";
@@ -74,4 +74,11 @@ export const api = {
       headers: JSON_HEADERS,
       body: JSON.stringify({ role }),
     }),
+  listFiles: () => request<FileInfo[]>("/files"),
+  uploadFile: (file: File) => {
+    const body = new FormData();
+    body.append("file", file);
+    return request<FileInfo>("/files", { method: "POST", body }, 30_000);
+  },
+  fileUrl: (fileId: string) => request<FileUrl>(`/files/${encodeURIComponent(fileId)}/url`),
 };

@@ -10,6 +10,8 @@ import type { FieldErrors, Role } from "@/lib/types";
 
 export type LoginState = { email?: string; error?: string };
 
+export type UploadState = { ok?: boolean; message?: string };
+
 export type CreateUserState = {
   ok?: boolean;
   message?: string;
@@ -73,5 +75,21 @@ export async function changeRole(userId: string, role: Role): Promise<{ error?: 
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     return { error: error.message };
+  }
+}
+
+export async function uploadFile(_prev: UploadState, formData: FormData): Promise<UploadState> {
+  const file = formData.get("file");
+  if (!(file instanceof File) || file.size === 0) return { message: "Choose a file first." };
+  try {
+    await getCurrentUser();
+    const saved = await api.uploadFile(file);
+    log("info", "file_uploaded", { file: saved.id, size: saved.size });
+    refresh();
+    return { ok: true, message: `Uploaded ${saved.filename}.` };
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    log("warn", "file_rejected", { status: error.status });
+    return { message: error.message };
   }
 }

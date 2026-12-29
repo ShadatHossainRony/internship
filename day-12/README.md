@@ -1,6 +1,6 @@
 # Day 12: Debugging, Docker, Deployment, CI/CD & GCS
 
-The full stack from the last days, in containers: the FastAPI user API (Day 7, layered on Day 8, tested on Day 9), the Next.js admin frontend (Day 11) and PostgreSQL 18. Later steps add a Google Cloud Storage upload endpoint, a GitHub Actions workflow, and the debugging exercises.
+The full stack from the last days, in containers: the FastAPI user API (Day 7, layered on Day 8, tested on Day 9), the Next.js admin frontend (Day 11) and PostgreSQL 18. On top of that: private file uploads to Google Cloud Storage with signed download URLs (against a local emulator), the debugging exercises, and, still to come, a GitHub Actions workflow.
 
 The work is done step by step, and this README grows with it.
 
@@ -10,7 +10,7 @@ The work is done step by step, and this README grows with it.
 | --- | --- | --- |
 | 1 | Docker: two Dockerfiles, a Compose file with networks, a volume and secrets | done: stack healthy, Day 11 browser test 37 / 37 against the containers |
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
-| 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | |
+| 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | |
 | 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | |
 | 6 | Root-cause investigation of a feature broken by someone else | |
@@ -31,6 +31,12 @@ The work is done step by step, and this README grows with it.
 - **Debugging exercises**
   8. [Exercise: the container that keeps restarting](#8-exercise-the-container-that-keeps-restarting)
   9. [Exercise: a Cloud Run deployment that returns 5xx](#9-exercise-a-cloud-run-deployment-that-returns-5xx)
+- **Cloud Storage uploads**
+  10. [Private files in Cloud Storage](#10-private-files-in-cloud-storage)
+  11. [Signed URLs, and who signs them](#11-signed-urls-and-who-signs-them)
+  12. [Checking an upload](#12-checking-an-upload)
+  13. [The emulator in Compose](#13-the-emulator-in-compose)
+  14. [The My files page](#14-the-my-files-page)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -45,10 +51,16 @@ mkdir -p -m 700 secrets
 openssl rand -hex 24 | tr -d '\n' > secrets/db_password
 printf 'postgresql+psycopg://app:%s@db:5432/task_tracker_auth' "$(cat secrets/db_password)" > secrets/database_url
 openssl rand -base64 48 | tr -d '\n' > secrets/jwt_secret_key
+python3 -c '
+import json, subprocess
+key = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, text=True, check=True).stdout
+json.dump({"type": "service_account", "project_id": "local", "private_key": key,
+           "client_email": "local-signer@local.iam.gserviceaccount.com",
+           "token_uri": "https://oauth2.googleapis.com/token"}, open("secrets/gcs_signer.json", "w"))'
 chmod 644 secrets/*
 ```
 
-The password is hex, so it can go into the database URL without escaping. Why the files are `644` inside a `700` folder: [§5](#5-build-arguments-environment-variables-and-secrets).
+The password is hex, so it can go into the database URL without escaping. `gcs_signer.json` is a throwaway key that only signs download URLs for the local emulator ([§11](#11-signed-urls-and-who-signs-them)); it isn't a real Google account. Why the files are `644` inside a `700` folder: [§5](#5-build-arguments-environment-variables-and-secrets).
 
 **2. Build and start:**
 
@@ -72,6 +84,8 @@ Then open `http://localhost:3000` and log in.
 | `http://localhost:3000` | the Next.js admin (Day 11) |
 | `http://localhost:8000/docs` | FastAPI's interactive docs |
 | `http://localhost:8000/health` | the health check the header badge polls |
+| `http://localhost:3000/files` | upload files and download them through signed URLs (any logged-in user) |
+| `http://localhost:4443/storage/v1/b/user-files/o` | the emulator's object list, to see what is stored |
 
 The database has no published port. Use `sudo docker compose exec db psql -U app -d task_tracker_auth`.
 
@@ -79,23 +93,33 @@ The database has no published port. Use `sudo docker compose exec db psql -U app
 
 ```text
 day-12/
-├── compose.yaml              db, migrate, api, web; two networks; one volume; three secrets
-├── secrets/                  git-ignored: db_password, database_url, jwt_secret_key
-├── backend/                  the Day 9 API
-│   ├── Dockerfile            uv build stage → slim runtime, non-root, listens on $PORT
-│   ├── .dockerignore
-│   ├── app/core/config.py    now also reads secrets from /run/secrets
-│   └── ...                   app/, migrations/, tests/, pyproject.toml, uv.lock
-└── frontend/                 the Day 11 Next.js app
-    ├── Dockerfile            deps → build → standalone runtime, non-root
-    ├── .dockerignore
-    ├── next.config.ts        now output: "standalone"
-    └── ...                   app/, lib/, proxy.ts, package.json
+├── compose.yaml                db, migrate, api, gcs, web; three networks; two volumes; four secrets
+├── secrets/                    git-ignored: db_password, database_url, jwt_secret_key, gcs_signer.json
+├── debug/                      broken overrides and a helper for the exercises (§8, §9)
+├── docs/                       screenshots
+├── backend/                    the Day 9 API
+│   ├── Dockerfile              uv build stage → slim runtime, non-root, listens on $PORT
+│   ├── app/
+│   │   ├── core/config.py      reads /run/secrets; gcs_bucket, gcs_public_url
+│   │   ├── storage/gcs.py      the only code that talks to Cloud Storage: upload, sign
+│   │   ├── services/file.py    the rules: size, type from the bytes, names, who may download
+│   │   ├── repositories/file.py
+│   │   ├── schemas/file.py     FileRead, FileUrl
+│   │   ├── api/v1/files.py     POST /files, GET /files, GET /files/{id}/url
+│   │   └── db/models.py        + StoredFile (table "files")
+│   ├── migrations/versions/    + add files table
+│   └── tests/                  + tests for files in storage/, services/, repositories/, api/
+└── frontend/                   the Day 11 Next.js app
+    ├── Dockerfile              deps → build → standalone runtime, non-root
+    ├── next.config.ts          output: "standalone", Server Action body limit 6 MB
+    ├── app/files/              page.tsx, error.tsx, [id]/download/route.ts
+    ├── app/ui/                 + upload-form.tsx, logout-button.tsx, error-panel.tsx
+    └── lib/                    + api.listFiles / uploadFile / fileUrl, the uploadFile action
 ```
 
 ## What changed from Day 9 and Day 11
 
-The application code is the same. Only these changed:
+For Docker (step 1) the application code stayed the same; only the files below changed. The uploads of step 3 are new code, described in [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page).
 
 | File | Change | Why |
 | --- | --- | --- |
@@ -104,6 +128,8 @@ The application code is the same. Only these changed:
 | `frontend/next.config.ts` | `output: "standalone"` | the build produces a small self-contained server for the image ([§1](#1-images-and-the-two-dockerfiles)) |
 | `frontend/package.json`, `package-lock.json` | package renamed `user-admin-web` | the lock still said `day-11`; only the two name fields changed |
 | `.gitignore` (repo root) | `secrets/` | secret files never get committed |
+| `frontend/proxy.ts` | the matcher also covers `/files` | the new page is protected the same way as `/users` |
+| `frontend/app/users/page.tsx`, `error.tsx` | logout button and error panel moved into shared components; dates in UTC; a link to the member's files | reused by the files page ([§14](#14-the-my-files-page)) |
 
 ---
 
@@ -588,6 +614,213 @@ Cloud Run keeps every deployment as a **revision**, and routes traffic to revisi
 
 ---
 
+# Cloud Storage uploads
+
+## 10. Private files in Cloud Storage
+
+> *Add a GCS upload endpoint: integrate the Google Cloud Storage Python client to support file uploads and signed URLs.*
+
+Every user, member or admin, can upload files that only they can see, and download them again through a short-lived signed URL.
+
+| Route | Does | Answers |
+| --- | --- | --- |
+| `POST /api/v1/files` (multipart, field `file`) | checks and stores one file | **201** `FileRead`; 400 empty, 413 over 5 MB, 415 wrong type, 503 storage down |
+| `GET /api/v1/files` | your files, newest first | **200** `[FileRead]` |
+| `GET /api/v1/files/{id}/url` | a signed download URL, valid 15 minutes | **200** `{"url", "expires_at"}`; **404** if the file isn't yours (admins may fetch any) |
+
+`FileRead` is `{id, filename, content_type, size, created_at}`. The bucket name and object path are never sent to a client.
+
+**Where the bytes go:**
+
+```text
+upload    browser ─(form POST)─▶ Next.js Server Action ─(multipart + Bearer)─▶ FastAPI ─▶ Cloud Storage
+                                                                                  └──▶ PostgreSQL (one row)
+
+download  browser ─▶ Next.js /files/{id}/download ─▶ FastAPI: "sign a URL" ─▶ 307 redirect
+          browser ─────────────────────── GET signed URL ──────────────────────▶ Cloud Storage
+```
+
+Uploads go **through** the API, so nothing is stored before it has been checked ([§12](#12-checking-an-upload)). Downloads **don't**: the API only signs a URL, and the bytes go straight from the bucket to the browser. The API never streams files, and the bucket never has to be public.
+
+**The layers** follow Day 8's structure, with one new layer for the storage client:
+
+| File | Layer | Job |
+| --- | --- | --- |
+| `app/api/v1/files.py` | API | HTTP in and out: read at most 5 MB + 1 byte of the upload, call the service |
+| `app/services/file.py` | service | the rules: size, type, filename, who may download, when to commit |
+| `app/repositories/file.py` | repository | the queries on the `files` table |
+| `app/storage/gcs.py` | **storage** (new) | the only code that imports `google.cloud.storage`: upload, sign |
+| `app/db/models.py` (`StoredFile`) + a migration | database | the `files` table: id, owner, filename, content type, size, time |
+
+`tests/test_architecture.py` now also checks the storage layer: like `core`, it may not import FastAPI, the database or any other layer. That keeps Google's client library out of everything except one file, which the tests can replace with a fake.
+
+**Object names come from ids, never from the filename:** `users/<owner id>/<file id>`. A filename like `../../etc/passwd` or `index.html` can't overwrite anything or land somewhere unexpected. The real name is only stored in the row, and used as the download name.
+
+**One table row per file, written in this order:**
+
+1. `INSERT` the row and `flush()`: the database assigns the id, which names the object.
+2. Upload the bytes.
+3. `COMMIT`.
+
+| Goes wrong at | Result |
+| --- | --- |
+| the upload (storage down) | 503; the request ends without a commit, so the row is rolled back |
+| the commit, after the upload | the object stays in the bucket without a row: an orphan. Rare (the `INSERT` already succeeded), and harmless to users, but it costs storage. A lifecycle rule or a cleanup job would remove such objects |
+| later: the user is deleted | `ON DELETE CASCADE` removes the rows. The objects stay under `users/<id>/`, and a real deletion would also delete that prefix |
+
+## 11. Signed URLs, and who signs them
+
+A **V4 signed URL** is a normal Cloud Storage URL plus query parameters that prove someone with access to the bucket allowed this one request. Real example from the API, shortened:
+
+```text
+http://localhost:4443/user-files/users/01a2c308-…/01a2c351-…
+  ?X-Goog-Algorithm=GOOG4-RSA-SHA256
+  &X-Goog-Credential=local-signer%40local.iam.gserviceaccount.com%2F20261229%2F…
+  &X-Goog-Date=…&X-Goog-Expires=900&X-Goog-SignedHeaders=host
+  &response-content-disposition=…   (URL-encoded: attachment; filename="notes.txt"; …)
+  &X-Goog-Signature=…   (512 hex characters: an RSA-2048 signature)
+```
+
+| Part | Meaning |
+| --- | --- |
+| `X-Goog-Credential` | which service account signed it |
+| `X-Goog-Date`, `X-Goog-Expires=900` | valid for 900 s = 15 minutes from the signing time |
+| `response-content-disposition` | part of the signature: Cloud Storage answers with `Content-Disposition: attachment; filename="notes.txt"`, so the browser saves the file instead of showing it |
+| `X-Goog-Signature` | the signature over all of the above. Changing any part makes it invalid |
+
+Anyone holding the URL can download the file until it expires, so it is handed out only to the owner (or an admin), and only on request. The page doesn't contain URLs; it links to `/files/{id}/download`, which asks for a fresh URL on every click.
+
+**Signing needs a private key, or Google's help.** `FileStorage` uses Application Default Credentials (`google.auth.default()`) and picks the way to sign from what it finds:
+
+| Where it runs | Credentials | How the URL is signed |
+| --- | --- | --- |
+| Local, with the emulator | `GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/gcs_signer`, a throwaway service-account key | locally with that private key, no network |
+| Cloud Run | the service's own account, from the metadata server; **no key file** | `refresh()` gets a token, then Google signs through the IAM **signBlob** API. The account needs the *Service Account Token Creator* role on itself |
+| A real key file | a downloaded service-account key | locally. Works, but long-lived key files are what Google advises against: they leak |
+
+`tests/storage/test_gcs.py` covers all three paths without network access. One test signs a real URL with a freshly generated RSA key and checks the algorithm, expiry, download name and signature length.
+
+**What the emulator changes.** `fake-gcs-server` speaks the Cloud Storage API, with three differences that matter here:
+
+- **Requests:** the client library sends them to the emulator when `STORAGE_EMULATOR_HOST=http://gcs:4443` is set. `FileStorage` then uses anonymous credentials for those calls; the key is only for signing.
+- **The URL's host:** the client would put its own endpoint, `http://gcs:4443`, into the signed URL, and the browser can't resolve `gcs`. `GCS_PUBLIC_URL=http://localhost:4443` replaces it; in production the setting is empty, and the URL points to `storage.googleapis.com`.
+- **Signatures are not checked.** Tested against the running emulator:
+
+  ```text
+  signed URL                         → 200
+  signature changed to 00000000…     → 200
+  no query string at all             → 200
+  ```
+
+  Locally the bucket is effectively readable by anyone who can reach port 4443, which is published on `127.0.0.1` only. Expiry and tampering can only be tested against a real bucket, which is planned for the end of the day.
+
+## 12. Checking an upload
+
+The API never trusts what the client says about a file.
+
+| Check | Where | Why |
+| --- | --- | --- |
+| **Size ≤ 5 MB** | the route reads at most 5 MB + 1 byte; the service refuses more → **413** | one extra byte is enough to know the file is too big |
+| **Not empty** | service → **400** | |
+| **Type from the bytes** | `detect_type()`: PNG, JPEG and PDF by their first bytes; otherwise text must be valid UTF-8 with no control characters except tabs and line breaks → else **415** | the `Content-Type` header is chosen by the client and proves nothing |
+| **Clean filename** | `clean_filename()`: the last path part, no control characters or quotes, at most 200 characters | it ends up in a `Content-Disposition` header and on the page |
+| **Owner or admin** | `download_url()` → **404** otherwise | "not found" also for files that exist, so ids can't be probed |
+
+**HTML is stored as text.** `<script>alert(1)</script>` passes as UTF-8 text and is stored as `text/plain`, with the client's `text/html` ignored. Downloads are also `attachment`s. The browser never renders uploaded HTML or runs uploaded scripts, so the bucket can't be used to host pages, such as a fake login form.
+
+**Text detection had a bug**, which the tests caught. The first version called anything that decodes as UTF-8 "text", and the 8 bytes `GIF89a\x01\x00` decode fine, so this fake GIF header counted as text. Real text never contains a NUL byte. The second rule (no control characters) closed the gap, and checking 5 MB this way takes about 18 ms.
+
+**Limits outside the API.** The 5 MB check runs after the upload has arrived. FastAPI (Starlette) first writes a multipart upload to a temporary file, so a huge upload still costs disk and bandwidth before the API can refuse it. In front of the API there are more limits:
+
+| Layer | Limit |
+| --- | --- |
+| the browser (upload form) | files over 5 MB: message, and the button is disabled |
+| Next.js Server Actions | `bodySizeLimit: "6mb"` (default 1 MB); 5 MB plus multipart overhead. Over that: `Body exceeded 6mb limit.` |
+| Cloud Run | 32 MiB per HTTP/1 request |
+| FastAPI | 5 MB + 1 byte read, then 413 |
+
+**Results against the containers** (`curl` as the test admin):
+
+| Upload | Answer |
+| --- | --- |
+| `notes.txt` (32 bytes of text) | 201, `text/plain` |
+| `red.png` (a real 4×4 PNG) | 201, `image/png` |
+| `page.html` sent as `text/html` | 201, **`text/plain`** |
+| `anim.gif` | 415 `Only PNG, JPEG, PDF and plain text files are accepted` |
+| 5 MB + 1 byte | 413 `File is larger than 5 MB` |
+| an empty file | 400 `File is empty` |
+| no token | 401 `Not authenticated` |
+| the member asking for the admin's file URL | 404 `File not found` |
+
+Each signed URL downloaded a byte-identical copy, with `Content-Type` from the upload check and `Content-Disposition: attachment; filename="…"`.
+
+## 13. The emulator in Compose
+
+```yaml
+gcs:
+  image: fsouza/fake-gcs-server:1.56.1
+  entrypoint:
+    - sh
+    - -c
+    - mkdir -p /data/user-files && exec /bin/fake-gcs-server -data /data -scheme http -port 4443 -public-host localhost:4443 -external-url http://gcs:4443
+  volumes: [gcsdata:/storage]
+  ports: ["127.0.0.1:4443:4443"]
+  networks: [storage]
+```
+
+| Piece | Why |
+| --- | --- |
+| `mkdir -p /data/user-files` | the emulator turns each empty folder in `/data` into an empty bucket (`generateObjectsFromFiles` in its source), so the bucket exists without an init container |
+| `-scheme http` | the default is HTTPS with a self-signed certificate |
+| `-public-host localhost:4443` | the emulator accepts download requests addressed to this host, which is where signed URLs point |
+| `-external-url http://gcs:4443` | the address the emulator gives back for follow-up upload requests; only the API uploads |
+| `gcsdata:/storage` | objects survive `docker compose down`, like the database |
+| network `storage` | not `internal`, because a published port needs a normal network. Only `api` and `gcs` are on it; the web server can't reach the emulator |
+| image version pinned | `latest` could change under the project without notice |
+
+The API gets three more settings and one more secret:
+
+```yaml
+STORAGE_EMULATOR_HOST: http://gcs:4443          # read by the Google client library itself
+GCS_PUBLIC_URL: http://localhost:4443           # where signed URLs point (Settings.gcs_public_url)
+GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcs_signer
+```
+
+`depends_on: gcs: condition: service_healthy` starts the API only after the emulator answers `GET /storage/v1/b`. The image grew from 359 MB to 397 MB with the Google client libraries.
+
+**Switching to a real bucket** later changes configuration, not code: remove `STORAGE_EMULATOR_HOST`, `GCS_PUBLIC_URL` and the signer key, set `GCS_BUCKET`, and give the runtime's service account access to the bucket and permission to sign.
+
+## 14. The My files page
+
+![My files with three uploads and a refused GIF](docs/files-page.png)
+
+| Piece | Kind | Does |
+| --- | --- | --- |
+| `app/files/page.tsx` | Server Component | `getCurrentUser()` (any role), `api.listFiles()`, the table |
+| `app/ui/upload-form.tsx` | Client Component | `useActionState(uploadFile)`, a 5 MB check in the browser, the message |
+| `uploadFile` in `lib/actions.ts` | Server Action | re-checks the session, sends the file to the API, `refresh()`; API errors become the message |
+| `app/files/[id]/download/route.ts` | Route Handler | asks the API for a signed URL and answers **307** to it; 404 text for someone else's file; an expired session → `/login?expired=1` |
+| `app/files/error.tsx` | error boundary | the shared `ErrorPanel`, "Could not load your files" |
+| `proxy.ts` | Proxy | the matcher now covers `/files/:path*` too |
+
+The header has links to *Users* and *My files*, and a member on the "Admins only" page gets a link to their files.
+
+**Why a Route Handler for downloads.** The browser can't ask the API itself: the token is in an httpOnly cookie that only the Next.js server reads (Day 11). A Route Handler is a plain `GET` URL that can answer with a redirect, so the download link is an ordinary `<a href>` and works without JavaScript. A Server Action can't serve as a link target.
+
+**Without JavaScript, uploading works.** `/files` has no `loading.tsx`, so the page isn't streamed, and a plain HTML form `POST` runs the Server Action and renders the page with its result. This is the opposite of `/users` on Day 11, where streaming hid the content. The browser test logged in, uploaded a file and saw "Uploaded notes.txt." with JavaScript turned off.
+
+**A time-zone bug found by the screenshot.** The first screenshot said a file was uploaded "29 Dec 2026, 19:49", although it was 01:49 on 30 December on this machine (UTC+6):
+
+```text
+same code, two uploads a few minutes apart:
+  dev server on this machine (TZ Asia/Dhaka)  →  30 Dec 2026, 01:43
+  the web container (TZ UTC)                  →  29 Dec 2026, 19:49
+```
+
+Server Components format dates on the server, in **the server's** time zone, and the container runs in UTC. Nothing on the page said which zone it was. The page now formats with `timeZone: "UTC"` and adds "UTC", so the output is the same wherever the server runs. Showing each user their own time would mean formatting in the browser (a Client Component), or knowing the user's zone on the server.
+
+---
+
 ## Checks so far
 
 **First run of the stack** (`sudo docker compose up --build -d`; the `CREATED` column is left out below):
@@ -615,6 +848,22 @@ user-admin-web-1       user-admin-web:dev   "docker-entrypoint.s…"   web      
 | CORS for the badge | `curl -H "Origin: http://localhost:3000" localhost:8000/health` | `access-control-allow-origin: http://localhost:3000` |
 | Proxy inside the container | `curl localhost:3000/users` | 307 to `/login` |
 | Day 11's browser test (Playwright), pointed at the containers | test users registered through the API, the admin promoted with `docker compose exec api python -m app.make_admin` | **37 / 37**, run twice |
+
+**Step 3, file uploads:**
+
+| Check | Result |
+| --- | --- |
+| Backend `pytest --cov` (scratch PostgreSQL 16) | 210 tests, 209 passed, **100% coverage**; 53 are new: storage 12, service 27, repository 3, API 10, plus the new architecture rule. The one failure is the version-7 id check (see below) |
+| `ruff check`, `ruff format --check` | clean |
+| Migration | `upgrade`, `downgrade`, `upgrade` clean; `alembic check`: no differences from the models |
+| `curl` against the containers ([§12](#12-checking-an-upload)) | every answer as designed; downloads byte-identical; another user's file 404 |
+| Emulator signatures ([§11](#11-signed-urls-and-who-signs-them)) | not checked: a tampered or missing signature still downloads (expected for the emulator) |
+| Files browser test (Playwright), dev server and containers | **22 / 22**, three times against the containers; includes downloads, refusals, someone else's file and an upload without JavaScript |
+| Day 11's browser test after the header and users-page changes | **37 / 37**, three times |
+| Frontend `lint`, `typecheck`, `build` | clean; new routes `ƒ /files` and `ƒ /files/[id]/download` |
+| Time-zone fix ([§14](#14-the-my-files-page)) | `docker compose exec web date` → `Tue Dec 29 19:53:18 UTC 2026`; the page now says `29 Dec 2026, 19:49 UTC` (screenshot in §14) |
+
+A test that passed only sometimes came up on the way: `test_users_list_only_their_own_files` failed about half the time. PostgreSQL's `now()` is the time the **transaction** started, and each test runs inside one transaction, so two uploads in the same test got the same `created_at`. The tie was then broken by the id, and the scratch database's `uuidv7()` stand-in makes random ids, while PostgreSQL 18's real ones are ordered by time. The API test now checks ownership only, and the order is tested in the repository test with explicit times. Step 5's intermittent-failure exercise comes back to this.
 
 **Before Docker was available** (checked without a daemon):
 

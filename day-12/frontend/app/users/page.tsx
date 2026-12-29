@@ -2,23 +2,17 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { api } from "@/lib/api";
 import { getCurrentUser } from "@/lib/auth";
-import { logout } from "@/lib/actions";
 import { CreateUserForm } from "@/app/ui/create-user-form";
+import { LogoutButton } from "@/app/ui/logout-button";
 import { RoleToggle } from "@/app/ui/role-toggle";
 
 export const metadata: Metadata = { title: "Users" };
 
 const PAGE_SIZE = 10;
-const dateFormat = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium" });
+const dateFormat = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
 
 export default async function UsersPage({ searchParams }: PageProps<"/users">) {
   const me = await getCurrentUser();
-
-  const logoutButton = (
-    <form action={logout}>
-      <button className="rounded border px-3 py-1.5 text-sm hover:bg-gray-50">Log out</button>
-    </form>
-  );
 
   if (me.role !== "admin") {
     return (
@@ -27,7 +21,12 @@ export default async function UsersPage({ searchParams }: PageProps<"/users">) {
         <p className="text-gray-600">
           You are logged in as {me.username}, a member. Only admins can manage users.
         </p>
-        {logoutButton}
+        <p>
+          <Link href="/files" className="text-blue-700 hover:underline">
+            Go to your files →
+          </Link>
+        </p>
+        <LogoutButton />
       </div>
     );
   }
@@ -46,7 +45,7 @@ export default async function UsersPage({ searchParams }: PageProps<"/users">) {
           <h1 className="text-2xl font-bold">Users</h1>
           <p className="text-sm text-gray-600">Logged in as {me.username} (admin)</p>
         </div>
-        {logoutButton}
+        <LogoutButton />
       </div>
 
       <div className="grid items-start gap-8 lg:grid-cols-[20rem_1fr]">

@@ -6,4 +6,4 @@ export function proxy(request: NextRequest) {
   }
 }
 
-export const config = { matcher: "/users/:path*" };
+export const config = { matcher: ["/users/:path*", "/files/:path*"] };

@@ -18,9 +18,17 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="flex min-h-full flex-col">
         <header className="border-b">
           <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-            <Link href="/users" className="text-lg font-bold">
-              User Admin
-            </Link>
+            <nav className="flex items-center gap-6">
+              <Link href="/users" className="text-lg font-bold">
+                User Admin
+              </Link>
+              <Link href="/users" className="text-sm text-gray-600 hover:text-gray-900">
+                Users
+              </Link>
+              <Link href="/files" className="text-sm text-gray-600 hover:text-gray-900">
+                My files
+              </Link>
+            </nav>
             <ApiStatus />
           </div>
         </header>

@@ -15,3 +15,7 @@ export type NewUser = Pick<User, "email" | "username" | "full_name"> & { passwor
 export type Token = { access_token: string; token_type: string; expires_in: number };
 
 export type FieldErrors = Partial<Record<string, string>>;
+
+export type FileInfo = { id: string; filename: string; content_type: string; size: number; created_at: string };
+
+export type FileUrl = { url: string; expires_at: string };
