@@ -1,0 +1,12 @@
+# Task PDFs (kept local)
+day_1_task.pdf
+day-*/*.pdf
+
+# Python
+.venv/
+__pycache__/
+.coverage
+
+# Local settings and secret files
+.env
+secrets/

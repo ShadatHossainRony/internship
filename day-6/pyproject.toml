@@ -1,0 +1,29 @@
+[project]
+name = "user-api"
+version = "0.1.0"
+description = "Day 6: FastAPI User CRUD API on the task tracker database"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.165.2",
+    "psycopg[binary]>=3.3.9",
+    "pydantic>=2.13,<3",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy>=2.0,<2.1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
