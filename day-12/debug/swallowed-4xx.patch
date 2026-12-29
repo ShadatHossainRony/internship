@@ -1,0 +1,14 @@
+diff --git a/day-12/frontend/lib/api.ts b/day-12/frontend/lib/api.ts
+index d63363a..44f7317 100644
+--- a/day-12/frontend/lib/api.ts
++++ b/day-12/frontend/lib/api.ts
+@@ -51,7 +51,8 @@ async function request<T>(path: string, init: RequestInit = {}, timeoutMs = 5000
+   }
+ 
+   const body = await response.json().catch(() => null);
+-  if (!response.ok) {
++  // A 4xx still carries JSON the caller can use; only server errors are failures.
++  if (response.status >= 500) {
+     log(response.status >= 500 ? "error" : "warn", "api_failed", { method, path, status: response.status });
+     throw toApiError(response.status, body?.detail);
+   }

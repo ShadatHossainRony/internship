@@ -12,7 +12,7 @@ The work is done step by step, and this README grows with it.
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | done: the first run on pull request #1 passed in 3 min 36 s ([§15](#15-the-github-actions-workflow)) |
-| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | |
+| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | in progress: browser → API done ([§16](#16-exercise-the-button-that-seems-to-work)) |
 | 6 | Root-cause investigation of a feature broken by someone else | |
 
 ## Contents
@@ -39,6 +39,8 @@ The work is done step by step, and this README grows with it.
   14. [The My files page](#14-the-my-files-page)
 - **Continuous integration**
   15. [The GitHub Actions workflow](#15-the-github-actions-workflow)
+- **More debugging exercises**
+  16. [Exercise: the button that seems to work](#16-exercise-the-button-that-seems-to-work)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -96,7 +98,7 @@ The database has no published port. Use `sudo docker compose exec db psql -U app
 day-12/
 ├── compose.yaml                db, migrate, api, gcs, web; three networks; two volumes; four secrets
 ├── secrets/                    git-ignored: db_password, database_url, jwt_secret_key, gcs_signer.json
-├── debug/                      broken overrides and a helper for the exercises (§8, §9)
+├── debug/                      broken overrides, a patch and a helper for the exercises (§8, §9, §16)
 ├── scripts/                    make-secrets.sh, smoke-test.sh (also used by CI)
 ├── docs/                       screenshots
 ├── backend/                    the Day 9 API
@@ -891,7 +893,7 @@ The Dockerfiles copy the lockfiles before the code ([§1](#1-images-and-the-two-
 | `make-secrets.sh` in an empty copy | creates all four files; a second run changes nothing; a new password rewrites the URL to match |
 | `smoke-test.sh` against the local stack | passed |
 
-**The first run** was started by opening [pull request #1](https://github.com/ShadatHossainRony/internship/pull/1) (`day-12-docker-cicd` into `day-11-forms-state`), on 29 December 2026 at 20:05 UTC ([run 52603146951](https://github.com/ShadatHossainRony/internship/actions/runs/52603146951)):
+**The first run** was started by opening [pull request #1](https://github.com/ShadatHossainRony/internship/pull/1) (`day-12-docker-cicd` into `main`), on 29 December 2026 at 20:05 UTC ([run 52603146951](https://github.com/ShadatHossainRony/internship/actions/runs/52603146951)):
 
 | Job | Result | Time |
 | --- | --- | --- |
@@ -901,6 +903,8 @@ The Dockerfiles copy the lockfiles before the code ([§1](#1-images-and-the-two-
 | **Whole run** | **passed** | **3 min 36 s** |
 
 The two checks ran side by side, and the image job started only after both had passed. It is the slowest, because it builds two images with an empty cache, pulls PostgreSQL and the emulator, and starts the stack.
+
+**The pull request was merged while CI was still running.** It was opened at 20:05:31 and merged at 20:05:55, 24 seconds later. The run went green about 3½ minutes after that, so nothing broken reached `main` this time, but nothing stopped it either. On GitHub, a branch rule ("Require status checks to pass before merging", with these three jobs as required checks) disables the merge button until the checks are green. Also, once the pull request is closed, pushing to its branch runs nothing: the workflow only listens to pull requests.
 
 The longest steps, from the run's step list (the API shows each step's start and end):
 
@@ -918,6 +922,140 @@ The longest steps, from the run's step list (the API shows each step's start and
 `pytest` exiting successfully means all 210 tests passed, since the suite has no skipped tests. That includes the version-7 id test, which fails only against the scratch PostgreSQL 16. "Show the stack after a failure" was skipped, as intended. Downloading a job's full log needs a logged-in GitHub user, so the logs themselves aren't quoted here.
 
 **Not in this workflow (yet):** pushing the images to a registry and deploying to Cloud Run. Both need Google Cloud credentials in GitHub. The safe way is Workload Identity Federation, where GitHub's short-lived OIDC token is exchanged for Google credentials, so no key file is stored in GitHub. That belongs with the real-GCP step at the end.
+
+---
+
+# More debugging exercises
+
+These run without Docker, so every log is at hand: the scratch PostgreSQL, the API with `uvicorn --port 8001`, and `next dev -p 3001` with `API_URL=http://localhost:8001`.
+
+## 16. Exercise: the button that seems to work
+
+> *Frontend → API: a button appears to work, but the request fails. Trace it from the browser UI → Network tab → API request → backend logs.*
+
+**The setup.** A one-line "clean-up" in the frontend's API client, kept as `debug/swallowed-4xx.patch`:
+
+```diff
+   const body = await response.json().catch(() => null);
+-  if (!response.ok) {
++  // A 4xx still carries JSON the caller can use; only server errors are failures.
++  if (response.status >= 500) {
+```
+
+Apply it with `git apply day-12/debug/swallowed-4xx.patch` and undo it with `git apply -R …`. For the scenario, a second admin deletes a user while the first admin still has the old list open.
+
+**The report:** "I clicked *Make admin*. The badge changed, then the user vanished from the list. No error."
+
+What a browser test recorded after the click (Playwright, the same steps as a user):
+
+```text
+t=100 ms   badge="admin"  error shown: none
+t=1000 ms  the row for user04@example.com is gone; rows left: 5; error in the table: false
+```
+
+Two easy guesses would both be wrong: "the toggle deletes users" and "a React state bug in `RoleToggle`". Instead of guessing, follow the request.
+
+### Step 1: the browser's Network tab
+
+```text
+POST /users  ->  200
+  request header next-action: 6035c041…
+  request payload: ["69def27d-…","admin"]
+  response content-type: text/x-component
+  response body (React's format, trimmed):
+    0:{"a":"$@1","q":"","i":true,"t":{ … the page … }}
+    1:{}
+```
+
+- **The request goes to the page, not to the API.** A Server Action is a `POST` to the current URL with a `Next-Action` header. Its payload is the arguments: the user id and `"admin"`. The call to FastAPI happens on the Next.js server, so it **can't appear** in the browser's Network tab. That's the backend-for-frontend design from Day 11.
+- **The response says "success".** In React's format, `"a":"$@1"` says the action's result is chunk `1`, and chunk `1` is `{}`: no `error`. The rest of the response is the page rendered again by `refresh()`, without the deleted user. That explains the vanishing row.
+- **Console:** nothing. **Application → Cookies:** `session` is `httpOnly`, and `document.cookie` is `""`. The token can't be inspected from the browser, by design.
+
+So the browser did exactly what it was told. The question moves to the server: why did the action report success?
+
+### Step 2: the Next.js server's log
+
+```text
+[app] role_changed user="a7023233-…" role="admin" by="fa07950c-…"
+ POST /users 200 in 81ms (next.js: 6ms, proxy.ts: 4ms, application-code: 71ms)
+  └─ ƒ changeRole("a7023233-…", "admin") in 15ms lib/actions.ts
+ │ PATCH http://localhost:8001/api/v1/users/a7023233-…/role 404 in 5ms (cache skip)
+```
+
+**A contradiction:** the app logged `role_changed`, but the `fetch` line just below says FastAPI answered **404**. The app's own log claims a success that never happened.
+
+### Step 3: the API's log, and the API alone
+
+```text
+INFO app.audit user_deleted by=fa07950c-… user=a7023233-…
+"DELETE /api/v1/users/a7023233-… HTTP/1.1" 204 No Content       ← the other admin, earlier
+"PATCH /api/v1/users/a7023233-…/role HTTP/1.1" 404 Not Found    ← our click
+```
+
+The same request sent straight to the API with `curl`:
+
+```text
+$ curl -X PATCH localhost:8001/api/v1/users/69def27d-…/role -H "Authorization: Bearer …" -d '{"role":"admin"}'
+{"detail":"User not found"} [404]
+```
+
+The API is right, and the user really is gone. So **the error is lost between FastAPI's 404 and the action's return value**, inside the Next.js server.
+
+### Step 4: read the path, find the change
+
+`changeRole` returns `{ error }` only when it catches an `ApiError`. `ApiError` is thrown by `request()` in `lib/api.ts`, and only `if (response.status >= 500)`. A 404 isn't 5xx, so its JSON body came back as if it were the updated user. `git blame` points at the two changed lines:
+
+```text
+da74706d (ShadatHossainRony 2026-12-30 00:24:13 +0600 53)   const body = await response.json().catch(() => null);
+00000000 (Not Committed Yet 2026-12-30 02:23:57 +0600 54)   // A 4xx still carries JSON the caller can use; only server errors are failures.
+00000000 (Not Committed Yet 2026-12-30 02:23:57 +0600 55)   if (response.status >= 500) {
+```
+
+Here the change isn't committed. In a real repository, `blame` shows the commit. The `git bisect` exercise in this step shows how to find such a commit when you don't know where to look.
+
+### Step 5: how far does it reach?
+
+`request()` is used by every call to the API, so other screens should be broken too. They were:
+
+| Action, with the bug | API answered | The user saw |
+| --- | --- | --- |
+| *Make admin* on a deleted user | 404 | the row vanished, no error |
+| log in with a wrong password | 401 | an **empty `session` cookie** was stored, and the login page came back with **no message** |
+| create a user with a taken email | 409 | **"Created undefined (undefined)."** and a `user_created` log line |
+
+### Root cause and fix
+
+| Possible fix | Effect |
+| --- | --- |
+| reload the list in `RoleToggle` after every click | hides the vanishing row; still no error; the other two screens stay broken |
+| in `changeRole`, treat a result without an `id` as an error | fixes one screen out of three |
+| **`request()` treats every non-2xx answer as an error again (`!response.ok`)** | **fixes all three at the place where the mistake is** |
+
+The patch was reverted, and the same checks ran again:
+
+```text
+t=100 ms   badge="member"  error shown: User not found          (rolled back, row stays)
+[app] api_failed method="PATCH" path="/users/774a893f-…/role" status=404
+log in with a wrong password   → "Incorrect email or password", no cookie
+create with a taken email      → "Email already registered" under Email
+```
+
+**Lessons:**
+
+- **`fetch()` only rejects when there's no answer at all** (network down, timeout). A 404 or 500 is a successful fetch, so `response.ok` has to be checked every time, in one shared place.
+- **Log success after it happened.** `role_changed` was written whenever no exception occurred, so the log contradicted the API.
+- **The cheap test was already there.** The Day 11 browser test has the check "toggle on a deleted user says 'User not found'", which fails on this bug. It doesn't run in CI, though (the CI scope chosen in step 4 was smoke tests only), so a bug like this would only be found by hand.
+
+**Which DevTools panel answers what:**
+
+| Panel | In this exercise |
+| --- | --- |
+| Elements | the row disappears (the symptom) |
+| Console | empty: the bug is silent |
+| **Network** | the action's response `1:{}`: the server said "success" |
+| Application → Cookies | `session` is httpOnly; the token can't be read from the page |
+| Sources | a breakpoint in `RoleToggle`'s `toggle()` after `await changeRole(…)` would show `result = {}` (not used here; the Network response showed the same) |
+| Server logs (Next.js, then FastAPI) | where the contradiction (`role_changed` and `404`) and the real error are |
 
 ---
 
