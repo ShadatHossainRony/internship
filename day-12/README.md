@@ -12,7 +12,7 @@ The work is done step by step, and this README grows with it.
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | done: the first run on pull request #1 passed in 3 min 36 s ([§15](#15-the-github-actions-workflow)) |
-| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | in progress: browser → API ([§16](#16-exercise-the-button-that-seems-to-work)) and slow endpoint ([§17](#17-exercise-the-endpoint-that-got-slow)) done |
+| 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | in progress: browser → API ([§16](#16-exercise-the-button-that-seems-to-work)) slow endpoint ([§17](#17-exercise-the-endpoint-that-got-slow)) and `git bisect` ([§18](#18-exercise-it-worked-yesterday)) done |
 | 6 | Root-cause investigation of a feature broken by someone else | |
 
 ## Contents
@@ -42,6 +42,7 @@ The work is done step by step, and this README grows with it.
 - **More debugging exercises**
   16. [Exercise: the button that seems to work](#16-exercise-the-button-that-seems-to-work)
   17. [Exercise: the endpoint that got slow](#17-exercise-the-endpoint-that-got-slow)
+  18. [Exercise: it worked yesterday](#18-exercise-it-worked-yesterday)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -99,7 +100,7 @@ The database has no published port. Use `sudo docker compose exec db psql -U app
 day-12/
 ├── compose.yaml                db, migrate, api, gcs, web; three networks; two volumes; four secrets
 ├── secrets/                    git-ignored: db_password, database_url, jwt_secret_key, gcs_signer.json
-├── debug/                      broken overrides, a patch and a helper for the exercises (§8, §9, §16)
+├── debug/                      broken overrides, a patch and helpers for the exercises (§8, §9, §16, §18)
 ├── scripts/                    make-secrets.sh, smoke-test.sh (also used by CI)
 ├── docs/                       screenshots
 ├── backend/                    the Day 9 API
@@ -1012,7 +1013,7 @@ da74706d (ShadatHossainRony 2026-12-30 00:24:13 +0600 53)   const body = await r
 00000000 (Not Committed Yet 2026-12-30 02:23:57 +0600 55)   if (response.status >= 500) {
 ```
 
-Here the change isn't committed. In a real repository, `blame` shows the commit. The `git bisect` exercise in this step shows how to find such a commit when you don't know where to look.
+Here the change isn't committed. In a real repository, `blame` shows the commit. [§18](#18-exercise-it-worked-yesterday) shows how to find such a commit when you don't know where to look.
 
 ### Step 5: how far does it reach?
 
@@ -1212,6 +1213,145 @@ Execution Time: 0.086 ms
 | 4 | Why is the query slow? | `EXPLAIN (ANALYZE, BUFFERS)` with the real parameters from the log: look for `Seq Scan` on big tables, `rows=` far larger than what's returned, `Sort … external merge  Disk`, estimated rows far from actual rows |
 | 5 | Fix and prove it | change one thing (index, query, data model), then the same `EXPLAIN` and the same timings |
 | 6 | Across all queries | the `pg_stat_statements` extension sums up time per query shape; this scratch database didn't have it enabled |
+
+
+## 18. Exercise: it worked yesterday
+
+> *Git: a feature worked yesterday but is broken today. Use git bisect, git blame, and the commit history to identify the problematic change.*
+
+**The setup**, in a throwaway clone (`git clone` into a temporary folder), so this repository's branches and reflog stay untouched. "Yesterday" is `c691e57`, the last commit of §17. "Today", eight small commits sit on top of it, by an author called "Exercise":
+
+```text
+93ea550 refactor: call the upload bytes content
+b27ab73 docs: note that keyset pagination can come later
+7f2e2cc feat: log the content type of uploads
+984da08 style: use an ellipsis character on the upload button
+7087c06 chore: tidy the file service constants
+ede3a99 test: keep dot-files' names
+0535800 feat: show the number of files in the heading
+5bedbfb docs: shorten the emulator caveat
+c691e57 docs: add the slow endpoint exercise with EXPLAIN        ← yesterday, known good
+```
+
+**The report:** "Download links stopped working; they seem to expire right away." No commit message mentions links or expiry.
+
+### Step 1: a known-good commit, a known-bad commit, and a check
+
+Bisect needs a yes/no question it can ask about any commit. Here, the file tests:
+
+```text
+today (93ea550)      FAILED tests/api/test_files.py::test_download_url
+                     FAILED tests/services/test_file_service.py::test_the_owner_gets_a_signed_url
+                     2 failed, 36 passed
+yesterday (c691e57)  37 passed
+```
+
+The check runs from `debug/bisect-judge.sh`, outside the repository, so checking out old commits can't change it. It turns pytest's exit code into what `git bisect run` expects:
+
+```sh
+cd day-12/backend || exit 125
+uv run -q pytest -q -p no:cacheprovider tests/api/test_files.py tests/services/test_file_service.py > /dev/null 2>&1
+code=$?
+[ "$code" -le 1 ] && exit "$code"   # 0 = good, 1 = a test failed = bad
+exit 125                            # pytest couldn't run at all: skip this commit, don't blame it
+```
+
+Without the last line, a commit where the tests can't even start (a syntax error, a missing dependency) would count as "bad", and bisect could blame the wrong commit.
+
+### Step 2: `git bisect run`
+
+```text
+$ git bisect start HEAD c691e57
+$ git bisect run sh judge.sh
+Bisecting: 3 revisions left to test after this (roughly 2 steps)
+[7087c064…] chore: tidy the file service constants
+Bisecting: 1 revision left to test after this (roughly 1 step)
+[05358008…] feat: show the number of files in the heading
+Bisecting: 0 revisions left to test after this (roughly 0 steps)
+[ede3a997…] test: keep dot-files' names
+7087c064bd9ae5b55d66feb97178ac031a4fdb07 is the first bad commit
+    chore: tidy the file service constants
+ day-12/backend/app/services/file.py | 4 ++--
+bisect found first bad commit                                      (5.2 s in total)
+```
+
+Bisect is a **binary search**: each test halves the remaining range, so 8 commits need 3 tests, 1,000 commits need 10, and a million only 20. It tested `7087c06` (bad), then `0535800` (good), then `ede3a99` (good), so the first bad commit must be `7087c06`. `git bisect reset` returns to where you started.
+
+### Step 3: confirm and read the change
+
+```text
+$ git blame -L 17,18 day-12/backend/app/services/file.py
+7087c064 (Exercise 2026-12-30 02:34:10 +0600 17) MAX_BYTES = 5 << 20  # 5 MiB
+7087c064 (Exercise 2026-12-30 02:34:10 +0600 18) URL_LIFETIME = timedelta(seconds=15)  # how long a download link works
+
+$ git log -S 'timedelta(seconds=15)' --oneline
+7087c06 chore: tidy the file service constants
+
+$ git show 7087c06
+-MAX_BYTES = 5 * 1024 * 1024
+-URL_LIFETIME = timedelta(minutes=15)
++MAX_BYTES = 5 << 20  # 5 MiB
++URL_LIFETIME = timedelta(seconds=15)  # how long a download link works
+```
+
+| Tool | Question it answers |
+| --- | --- |
+| `git bisect` | **which commit** changed the behaviour, without reading any code |
+| `git blame` | which commit **last touched each line** of a file |
+| `git log -S 'text'` ("pickaxe") | which commits **added or removed** that text |
+| `git show <commit>` | what exactly the commit changed |
+| `git log -L :download_url:path` | the history of one **function** (not needed here) |
+
+A "tidy" commit turned `minutes=15` into `seconds=15`. Signed URLs now expire after 15 seconds, and the test says so directly:
+
+```text
+E       AssertionError: assert 'https://stor…?expires=15' == 'https://stor…?expires=900'
+```
+
+The other line is harmless: `5 << 20` is 5,242,880, the same as `5 * 1024 * 1024`. The commit message didn't hint at the bug. That's why bisect asks the tests rather than the history's wording.
+
+### Step 4: undo it with `git revert`
+
+```text
+$ git revert --no-edit 7087c06
+Auto-merging day-12/backend/app/services/file.py
+[day-12-docker-cicd 9b13820] Revert "chore: tidy the file service constants"
+$ pytest … → 38 passed
+```
+
+`revert` **adds** a new commit that does the opposite; it doesn't rewrite history, which matters once commits are pushed and others have them. "Auto-merging" means a later commit (`7f2e2cc`, the log change) had touched the same file. Git combined the two because they changed different lines. The alternative is a fix-forward commit changing only `seconds` back to `minutes`. That would keep the harmless `5 << 20`, but a revert names the commit it undoes, so the history explains itself.
+
+### Two more tools for when things go wrong
+
+**`git reflog`: getting commits back after a bad reset.** Git records every place `HEAD` has been, even after a `reset --hard`. By default the entries are kept for 90 days, and for 30 days for commits that no branch points to any more, which is the case here:
+
+```text
+$ git reset --hard HEAD~3                 ← the accident: three commits gone from the branch
+HEAD is now at 7f2e2cc feat: log the content type of uploads
+$ git reflog -3
+7f2e2cc HEAD@{0}: reset: moving to HEAD~3
+9b13820 HEAD@{1}: revert: Revert "chore: tidy the file service constants"
+93ea550 HEAD@{2}: checkout: moving from ede3a997… to day-12-docker-cicd
+$ git reset --hard HEAD@{1}
+HEAD is now at 9b13820 Revert "chore: tidy the file service constants"
+```
+
+**`git cherry-pick`: one commit onto another branch.** Suppose yesterday's version is what runs in production, and only the logging change should go there now:
+
+```text
+$ git switch -c release c691e57
+$ git cherry-pick 7f2e2cc
+[release 9d4dc04] feat: log the content type of uploads
+$ pytest … → 37 passed
+```
+
+It copies the change as a new commit (`9d4dc04`, a new hash), leaving the broken constants commit behind.
+
+### Why it took 5 seconds
+
+- **Every commit was testable.** Small commits that each pass the tests are what make bisect fast and its answer trustworthy. A commit that mixes ten unrelated changes would still be found, but then you'd have to search inside it.
+- **There was a test for the behaviour.** Without one, bisect still works by hand: `git bisect good` and `git bisect bad` after checking each commit yourself, for example in the browser.
+- **`git bisect skip`** (or exit code 125) steps over commits that can't be tested. `git bisect log` records the session so it can be repeated.
 
 ---
 
