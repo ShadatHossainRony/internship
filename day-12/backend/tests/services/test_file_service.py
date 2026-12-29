@@ -30,7 +30,6 @@ class FakeFileRepository:
         return [file for file in self.rows.values() if file.owner_id == owner_id]
 
     def add(self, file):
-        file.id = uuid.uuid4()  # the database does this on flush
         self.rows[file.id] = file
 
 
@@ -84,8 +83,17 @@ def test_filenames_are_cleaned(name, cleaned):
     assert clean_filename(name) == cleaned
 
 
-def test_upload_stores_the_bytes_then_commits(service, session, storage, member, caplog):
+def test_upload_stores_the_bytes_before_writing_the_row(
+    service, session, storage, files, member, caplog
+):
+    steps = []
+    session.commit.side_effect = lambda: steps.append(("commit", len(files.rows)))
+    storage.upload.side_effect = lambda *args: steps.append(("upload", len(files.rows)))
+
     file = service.upload(member, "../photo.png", PNG)
+
+    # The connection goes back to the pool before the slow upload; the row comes after it.
+    assert steps == [("commit", 0), ("upload", 0), ("commit", 1)]
 
     assert (file.owner_id, file.filename, file.content_type, file.size) == (
         member.id,
@@ -95,8 +103,7 @@ def test_upload_stores_the_bytes_then_commits(service, session, storage, member,
     )
     assert file.object_name == f"users/{member.id}/{file.id}"
     storage.upload.assert_called_once_with(file.object_name, PNG, "image/png")
-    session.flush.assert_called_once()
-    session.commit.assert_called_once()
+    assert files.rows == {file.id: file}
     assert f"file_uploaded user={member.id} file={file.id} size={len(PNG)}" in caplog.text
 
 
@@ -120,11 +127,12 @@ def test_exactly_the_limit_is_accepted(service, member):
     assert service.upload(member, "big.txt", b"a" * MAX_BYTES).size == MAX_BYTES
 
 
-def test_a_failed_upload_is_not_committed(service, session, storage, member):
+def test_a_failed_upload_writes_no_row(service, session, storage, files, member):
     storage.upload.side_effect = StorageUnavailable()
     with pytest.raises(StorageUnavailable):
         service.upload(member, "photo.png", PNG)
-    session.commit.assert_not_called()  # the request ends and the row is rolled back
+    assert files.rows == {}
+    session.commit.assert_called_once()  # only the one that handed the connection back
 
 
 def test_users_list_only_their_own_files(service, member, admin):

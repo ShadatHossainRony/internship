@@ -65,20 +65,23 @@ class FileService:
         if content_type is None:
             raise UnsupportedFileType()
 
+        # The id is made here, not by the database, so the bytes can be stored before the row.
         file = StoredFile(
+            id=uuid.uuid4(),
             owner_id=actor.id,
             filename=clean_filename(filename),
             content_type=content_type,
             size=len(data),
         )
-        self.files.add(file)
-        # The INSERT runs now, so the database assigns the id that names the object. If the
-        # upload fails, the request ends without a commit and the row is rolled back.
-        self.db.flush()
+        # Storage can be slow. Ending the transaction that loaded the user hands its connection
+        # back to the pool, so a slow upload doesn't hold one while it waits (§19).
+        self.db.commit()
         self.storage.upload(file.object_name, data, content_type)
+        # Only a stored file gets a row; if the upload failed, nothing was written.
+        self.files.add(file)
         self.db.commit()
         self.db.refresh(file)
-        audit.info("file_uploaded user=%s file=%s size=%s", actor.id, file.id, file.size)
+        audit.info("file_uploaded user=%s file=%s size=%s", file.owner_id, file.id, file.size)
         return file
 
     def list_files(self, actor: User) -> list[StoredFile]:
