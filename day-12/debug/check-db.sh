@@ -1,3 +1,4 @@
+#!/bin/sh
 # Run inside the API container: docker compose run --rm --no-deps -T api sh < debug/check-db.sh
 echo "env DATABASE_URL:    ${DATABASE_URL:-<not set>}"
 echo "secret database_url: $(sed 's/:[^:@]*@/:***@/' /run/secrets/database_url)"

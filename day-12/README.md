@@ -1,6 +1,6 @@
 # Day 12: Debugging, Docker, Deployment, CI/CD & GCS
 
-The full stack from the last days, in containers: the FastAPI user API (Day 7, layered on Day 8, tested on Day 9), the Next.js admin frontend (Day 11) and PostgreSQL 18. On top of that: private file uploads to Google Cloud Storage with signed download URLs (against a local emulator), the debugging exercises, and, still to come, a GitHub Actions workflow.
+The full stack from the last days, in containers: the FastAPI user API (Day 7, layered on Day 8, tested on Day 9), the Next.js admin frontend (Day 11) and PostgreSQL 18. On top of that: private file uploads to Google Cloud Storage with signed download URLs (against a local emulator), a GitHub Actions workflow that lints, tests, builds and smoke-tests every pull request, and the debugging exercises.
 
 The work is done step by step, and this README grows with it.
 
@@ -11,7 +11,7 @@ The work is done step by step, and this README grows with it.
 | 1 | Docker: two Dockerfiles, a Compose file with networks, a volume and secrets | done: stack healthy, Day 11 browser test 37 / 37 against the containers |
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
-| 4 | GitHub Actions: ruff, tests and image builds on every pull request | |
+| 4 | GitHub Actions: ruff, tests and image builds on every pull request | written and validated locally ([§15](#15-the-github-actions-workflow)); first run on GitHub pending |
 | 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | |
 | 6 | Root-cause investigation of a feature broken by someone else | |
 
@@ -37,30 +37,30 @@ The work is done step by step, and this README grows with it.
   12. [Checking an upload](#12-checking-an-upload)
   13. [The emulator in Compose](#13-the-emulator-in-compose)
   14. [The My files page](#14-the-my-files-page)
+- **Continuous integration**
+  15. [The GitHub Actions workflow](#15-the-github-actions-workflow)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
 
 Your user isn't in the `docker` group on this machine, so every `docker` command needs `sudo`.
 
-**1. Secrets** (once). They are files in `day-12/secrets/`, which git ignores:
+**1. Secrets** (once). Files in `day-12/secrets/`, which git ignores:
 
 ```bash
-cd day-12
-mkdir -p -m 700 secrets
-openssl rand -hex 24 | tr -d '\n' > secrets/db_password
-printf 'postgresql+psycopg://app:%s@db:5432/task_tracker_auth' "$(cat secrets/db_password)" > secrets/database_url
-openssl rand -base64 48 | tr -d '\n' > secrets/jwt_secret_key
-python3 -c '
-import json, subprocess
-key = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, text=True, check=True).stdout
-json.dump({"type": "service_account", "project_id": "local", "private_key": key,
-           "client_email": "local-signer@local.iam.gserviceaccount.com",
-           "token_uri": "https://oauth2.googleapis.com/token"}, open("secrets/gcs_signer.json", "w"))'
-chmod 644 secrets/*
+bash day-12/scripts/make-secrets.sh
 ```
 
-The password is hex, so it can go into the database URL without escaping. `gcs_signer.json` is a throwaway key that only signs download URLs for the local emulator ([§11](#11-signed-urls-and-who-signs-them)); it isn't a real Google account. Why the files are `644` inside a `700` folder: [§5](#5-build-arguments-environment-variables-and-secrets).
+It creates whatever is missing and keeps what exists:
+
+| File | Content |
+| --- | --- |
+| `db_password` | 48 random hex characters, so it fits into a URL without escaping |
+| `database_url` | the API's database URL, with that password (rewritten whenever a new password is made) |
+| `jwt_secret_key` | 64 random characters that sign the login tokens |
+| `gcs_signer.json` | a throwaway service-account key that only signs download URLs for the local emulator ([§11](#11-signed-urls-and-who-signs-them)); not a real Google account |
+
+The folder is `700` and the files `644`; [§5](#5-build-arguments-environment-variables-and-secrets) explains why. PostgreSQL reads the password only when it creates the database, so a new `db_password` doesn't change an existing `pgdata` volume. That would need `docker compose down -v`, which deletes the data.
 
 **2. Build and start:**
 
@@ -92,10 +92,12 @@ The database has no published port. Use `sudo docker compose exec db psql -U app
 ## Project structure
 
 ```text
+.github/workflows/day-12-ci.yml   CI for this folder (§15); GitHub only reads workflows here
 day-12/
 ├── compose.yaml                db, migrate, api, gcs, web; three networks; two volumes; four secrets
 ├── secrets/                    git-ignored: db_password, database_url, jwt_secret_key, gcs_signer.json
 ├── debug/                      broken overrides and a helper for the exercises (§8, §9)
+├── scripts/                    make-secrets.sh, smoke-test.sh (also used by CI)
 ├── docs/                       screenshots
 ├── backend/                    the Day 9 API
 │   ├── Dockerfile              uv build stage → slim runtime, non-root, listens on $PORT
@@ -818,6 +820,78 @@ same code, two uploads a few minutes apart:
 ```
 
 Server Components format dates on the server, in **the server's** time zone, and the container runs in UTC. Nothing on the page said which zone it was. The page now formats with `timeZone: "UTC"` and adds "UTC", so the output is the same wherever the server runs. Showing each user their own time would mean formatting in the browser (a Client Component), or knowing the user's zone on the server.
+
+---
+
+# Continuous integration
+
+## 15. The GitHub Actions workflow
+
+> *Write a GitHub Actions workflow: automate linting (ruff), running tests, and building container images on pull requests.*
+
+The workflow is `.github/workflows/day-12-ci.yml` at the **root of the repository**, because GitHub doesn't read workflows from subfolders such as `day-12/`.
+
+**When it runs:**
+
+- `pull_request` with `paths: day-12/**` and the workflow file itself. A pull request that only touches another day doesn't start it.
+- `workflow_dispatch`: a "Run workflow" button on the Actions page, for a manual run.
+
+**Three jobs.** Two run in parallel; the third only starts if both pass:
+
+```text
+backend   ruff check · ruff format --check · pytest --cov  (+ a PostgreSQL 18 service) ─┐
+                                                                                         ├─▶ images: build both images,
+frontend  npm ci · lint · typecheck · build ─────────────────────────────────────────────┘           start Compose, smoke test
+```
+
+| Job | Steps | Notes |
+| --- | --- | --- |
+| **backend** | `uv sync --locked`, `ruff check`, `ruff format --check`, `pytest --cov` | A `postgres:18` **service container** runs next to the job, the way `db` runs next to `api` in Compose. Its health options make the job wait until it accepts connections. `pytest` creates `task_tracker_auth_test` itself and must reach 95% coverage. On real PostgreSQL 18, `uuidv7()` exists, so the version-7 id test that failed on the scratch database passes here |
+| **frontend** | `npm ci`, `npm run lint`, `npm run typecheck`, `npm run build` | Node 24, as in the Dockerfile. `npm ci` installs exactly the lockfile, unlike `npm install` |
+| **images** | build `user-admin-api:dev` and `user-admin-web:dev` with Buildx, `make-secrets.sh`, `docker compose up -d --no-build`, `smoke-test.sh`, then `docker compose down -v` | The images carry the names `compose.yaml` uses, so Compose starts exactly the images that were just built (`--no-build`). If anything fails, a step prints `docker compose ps -a` and all logs |
+
+**The smoke test** (`scripts/smoke-test.sh`) checks the running stack from the outside, with nothing but `curl`:
+
+1. waits up to 60 s for `/health` and `/login`;
+2. registers a user and logs in;
+3. uploads a file, lists it, downloads it through its signed URL from the emulator, and compares the bytes;
+4. checks `/login` → 200 and `/files` without a cookie → 307.
+
+It's the same script locally: `bash day-12/scripts/smoke-test.sh` passed against the stack on this machine.
+
+**Caches**, so a second run is faster:
+
+| What | Key |
+| --- | --- |
+| uv's download cache (`setup-uv`, `enable-cache`) | `day-12/backend/uv.lock` |
+| npm's download cache (`setup-node`, `cache: npm`) | `day-12/frontend/package-lock.json` |
+| Docker layers (`cache-from` / `cache-to: type=gha`) | one scope per image; `mode=max` also keeps the layers of the build stages |
+
+The Dockerfiles copy the lockfiles before the code ([§1](#1-images-and-the-two-dockerfiles)), so in CI too a code change rebuilds only the last layers.
+
+**Safety settings:**
+
+| Setting | Why |
+| --- | --- |
+| `permissions: contents: read` | the job's `GITHUB_TOKEN` can read the code and nothing else: no pushing, no commenting |
+| `persist-credentials: false` on checkout | the token isn't left in `.git/config` for later steps to find |
+| `concurrency` with `cancel-in-progress` | a new push to the same pull request stops the outdated run |
+| `timeout-minutes` per job | a stuck job ends instead of using up to 6 hours |
+| no repository secrets | every secret the stack needs is generated inside the job and deleted with it |
+| actions pinned to a major version (`@v7`) | readable and gets fixes. Pinning to a commit SHA would also protect against a compromised tag, at the cost of manual updates |
+
+**Checked locally before the first push:**
+
+| Check | Result |
+| --- | --- |
+| `actionlint` 1.7.12 (via `uvx --from actionlint-py actionlint`) | no findings. A copy with `ubuntu-lates` and a wrong job name in `needs` was rejected, so it really checks |
+| `check-jsonschema --builtin-schema vendor.github-workflows` | valid |
+| `shellcheck` on the scripts | clean (`debug/check-db.sh` got a `#!/bin/sh` line) |
+| Action inputs | each input used exists in that version's `action.yml`; all five actions run on Node 24 |
+| `make-secrets.sh` in an empty copy | creates all four files; a second run changes nothing; a new password rewrites the URL to match |
+| `smoke-test.sh` against the local stack | passed |
+
+**Not in this workflow (yet):** pushing the images to a registry and deploying to Cloud Run. Both need Google Cloud credentials in GitHub. The safe way is Workload Identity Federation, where GitHub's short-lived OIDC token is exchanged for Google credentials, so no key file is stored in GitHub. That belongs with the real-GCP step at the end.
 
 ---
 
