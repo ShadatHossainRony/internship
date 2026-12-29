@@ -16,6 +16,9 @@ from app.core.exceptions import (
     NotFoundError,
     PermissionDeniedError,
     RuleViolationError,
+    TooLargeError,
+    UnavailableError,
+    UnsupportedTypeError,
 )
 
 logger = logging.getLogger("app")
@@ -27,6 +30,9 @@ STATUS_CODES: dict[type[AppError], int] = {
     NotFoundError: 404,
     ConflictError: 409,
     RuleViolationError: 400,
+    TooLargeError: 413,
+    UnsupportedTypeError: 415,
+    UnavailableError: 503,
 }
 
 

@@ -6,6 +6,7 @@ service and the current user below are each created once, however many routes an
 ask for them.
 """
 
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, Query, Request
@@ -15,9 +16,12 @@ from sqlalchemy.orm import Session
 from app.core.config import API_V1_PREFIX, Settings, get_settings
 from app.db.models import User
 from app.db.session import get_db
+from app.repositories.file import FileRepository
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
+from app.services.file import FileService
 from app.services.user import UserService
+from app.storage.gcs import FileStorage
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 SessionDep = Annotated[Session, Depends(get_db)]
@@ -31,8 +35,21 @@ def get_user_service(db: SessionDep) -> UserService:
     return UserService(db, UserRepository(db))
 
 
+@lru_cache  # one client and one set of credentials for the whole process
+def get_file_storage() -> FileStorage:
+    settings = get_settings()
+    return FileStorage(settings.gcs_bucket, settings.gcs_public_url)
+
+
+def get_file_service(
+    db: SessionDep, storage: Annotated[FileStorage, Depends(get_file_storage)]
+) -> FileService:
+    return FileService(db, FileRepository(db), storage)
+
+
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+FileServiceDep = Annotated[FileService, Depends(get_file_service)]
 
 
 def get_client_ip(request: Request) -> str:

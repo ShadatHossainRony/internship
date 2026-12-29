@@ -162,3 +162,24 @@ class Label(Base):
 
     project: Mapped[Project] = relationship(back_populates="labels")
     tasks: Mapped[list[Task]] = relationship(secondary=task_labels, back_populates="labels")
+
+
+class StoredFile(Base):
+    """An uploaded file. The bytes live in Cloud Storage; this row says whose they are and what
+    they are. Deleting the user deletes the rows (the objects stay in the bucket)."""
+
+    __tablename__ = "files"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=func.uuidv7())
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    filename: Mapped[str]  # as uploaded, cleaned; only used for display and the download name
+    content_type: Mapped[str]  # detected from the bytes, not taken from the client
+    size: Mapped[int]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    @property
+    def object_name(self) -> str:
+        """Where the bytes are in the bucket. Built from ids only, never from the filename."""
+        return f"users/{self.owner_id}/{self.id}"

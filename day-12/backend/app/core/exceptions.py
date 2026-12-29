@@ -41,6 +41,18 @@ class RuleViolationError(AppError):
     """The request is well formed but breaks a business rule."""
 
 
+class TooLargeError(AppError):
+    """The request carries more data than allowed."""
+
+
+class UnsupportedTypeError(AppError):
+    """The request carries a kind of content that isn't accepted."""
+
+
+class UnavailableError(AppError):
+    """A service the app depends on can't be reached right now."""
+
+
 # The specific errors the services raise.
 
 
@@ -70,3 +82,23 @@ class UserOwnsProjects(ConflictError):
 
 class CannotChangeOwnRole(RuleViolationError):
     message = "You can't change your own role"
+
+
+class FileNotFound(NotFoundError):
+    message = "File not found"
+
+
+class EmptyFile(RuleViolationError):
+    message = "File is empty"
+
+
+class FileTooLarge(TooLargeError):
+    message = "File is larger than 5 MB"
+
+
+class UnsupportedFileType(UnsupportedTypeError):
+    message = "Only PNG, JPEG, PDF and plain text files are accepted"
+
+
+class StorageUnavailable(UnavailableError):
+    message = "File storage is unavailable"

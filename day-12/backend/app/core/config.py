@@ -28,6 +28,11 @@ class Settings(BaseSettings):
 
     access_token_expire_minutes: int = Field(default=30, ge=1, le=60)  # short-lived tokens
 
+    # Uploaded files. The bucket is private; clients download through signed URLs, which point
+    # to gcs_public_url when it's set (the local emulator) and to storage.googleapis.com otherwise.
+    gcs_bucket: str = "user-files"
+    gcs_public_url: str | None = None
+
     # Browser origins allowed to call the API. Empty: no cross-origin browser access.
     cors_origins: list[str] = []
 

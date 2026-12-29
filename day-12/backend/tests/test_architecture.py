@@ -12,9 +12,11 @@ from app.main import app
 APP = Path(__file__).parents[1] / "app"
 
 # Imports only point down: api -> services -> repositories -> db, and every layer may use core
-# and schemas. This also keeps the imports free of cycles.
+# and schemas. Services also use storage, which, like core, depends on nothing of the app.
+# This also keeps the imports free of cycles.
 FORBIDDEN = {
     "core": {"fastapi", "app.api", "app.services", "app.repositories", "app.db", "app.schemas"},
+    "storage": {"fastapi", "app.api", "app.services", "app.repositories", "app.db", "app.schemas"},
     "db": {"fastapi", "app.api", "app.services", "app.repositories", "app.schemas"},
     "schemas": {"fastapi", "app.api", "app.services", "app.repositories", "app.db"},
     "repositories": {"fastapi", "app.api", "app.services"},
