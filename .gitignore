@@ -5,6 +5,8 @@ day-*/*.pdf
 # Python
 .venv/
 __pycache__/
+.coverage
 
-# Local settings (may hold secrets)
+# Local settings and secret files
 .env
+secrets/
