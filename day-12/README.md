@@ -11,7 +11,7 @@ The work is done step by step, and this README grows with it.
 | 1 | Docker: two Dockerfiles, a Compose file with networks, a volume and secrets | done: stack healthy, Day 11 browser test 37 / 37 against the containers |
 | 2 | Docker debugging: a container that keeps restarting, Cloud Run-style startup failures | done: [§8](#8-exercise-the-container-that-keeps-restarting) and [§9](#9-exercise-a-cloud-run-deployment-that-returns-5xx) |
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
-| 4 | GitHub Actions: ruff, tests and image builds on every pull request | written and validated locally ([§15](#15-the-github-actions-workflow)); first run on GitHub pending |
+| 4 | GitHub Actions: ruff, tests and image builds on every pull request | done: the first run on pull request #1 passed in 3 min 36 s ([§15](#15-the-github-actions-workflow)) |
 | 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | |
 | 6 | Root-cause investigation of a feature broken by someone else | |
 
@@ -890,6 +890,32 @@ The Dockerfiles copy the lockfiles before the code ([§1](#1-images-and-the-two-
 | Action inputs | each input used exists in that version's `action.yml`; all five actions run on Node 24 |
 | `make-secrets.sh` in an empty copy | creates all four files; a second run changes nothing; a new password rewrites the URL to match |
 | `smoke-test.sh` against the local stack | passed |
+
+**The first run** was started by opening [pull request #1](https://github.com/ShadatHossainRony/internship/pull/1) (`day-12-docker-cicd` into `day-11-forms-state`), on 29 December 2026 at 20:05 UTC ([run 52603146951](https://github.com/ShadatHossainRony/internship/actions/runs/52603146951)):
+
+| Job | Result | Time |
+| --- | --- | --- |
+| Backend (ruff, pytest) | passed | 38 s |
+| Frontend (lint, typecheck, build) | passed | 33 s |
+| Docker images and smoke test | passed | 2 min 20 s |
+| **Whole run** | **passed** | **3 min 36 s** |
+
+The two checks ran side by side, and the image job started only after both had passed. It is the slowest, because it builds two images with an empty cache, pulls PostgreSQL and the emulator, and starts the stack.
+
+The longest steps, from the run's step list (the API shows each step's start and end):
+
+| Job | Step | Time |
+| --- | --- | --- |
+| backend | start the PostgreSQL 18 service container ("Initialize containers") | 13 s |
+| backend | `uv run pytest --cov` | 11 s |
+| frontend | `npm ci` | 8 s |
+| frontend | `npm run build` | 4 s |
+| images | build the API image | 26 s |
+| images | build the web image (installs all npm packages, then `next build`) | 79 s |
+| images | `docker compose up -d --no-build` (pull, start, wait for health checks) | 17 s |
+| images | `smoke-test.sh` | 3 s |
+
+`pytest` exiting successfully means all 210 tests passed, since the suite has no skipped tests. That includes the version-7 id test, which fails only against the scratch PostgreSQL 16. "Show the stack after a failure" was skipped, as intended. Downloading a job's full log needs a logged-in GitHub user, so the logs themselves aren't quoted here.
 
 **Not in this workflow (yet):** pushing the images to a registry and deploying to Cloud Run. Both need Google Cloud credentials in GitHub. The safe way is Workload Identity Federation, where GitHub's short-lived OIDC token is exchanged for Google credentials, so no key file is stored in GitHub. That belongs with the real-GCP step at the end.
 
