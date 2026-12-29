@@ -5,7 +5,7 @@ import uuid
 import pytest
 
 from app.api.deps import get_file_storage
-from app.core.exceptions import StorageUnavailable
+from app.core.exceptions import ObjectExists, StorageUnavailable
 from app.db.models import StoredFile
 from app.main import app
 from app.services.file import MAX_BYTES
@@ -22,6 +22,8 @@ class FakeStorage:
     def upload(self, name, data, content_type):
         if self.down:
             raise StorageUnavailable()
+        if name in self.objects:  # create-only, like the real upload
+            raise ObjectExists()
         self.objects[name] = (data, content_type)
 
     def signed_url(self, name, filename, expires):
@@ -79,6 +81,22 @@ def test_storage_down_is_a_503_and_saves_nothing(client, storage, member, auth_h
         {"detail": "File storage is unavailable"},
     )
     assert client.get(FILES, headers=auth_headers(member)).json() == []
+
+
+def test_an_existing_object_is_a_409_and_saves_nothing(client, storage, member, auth_headers):
+    first = upload(client, auth_headers(member), PNG).json()
+    taken = f"users/{member.id}/{first['id']}"
+    # The next upload gets the same object name, as with the bug in §20.
+    storage.upload = lambda name, data, content_type: FakeStorage.upload(
+        storage, taken, data, content_type
+    )
+    response = upload(client, auth_headers(member), b"other bytes", "other.txt")
+    assert (response.status_code, response.json()) == (
+        409,
+        {"detail": "A stored file already has this name"},
+    )
+    assert storage.objects[taken] == (PNG, "image/png")
+    assert len(client.get(FILES, headers=auth_headers(member)).json()) == 1
 
 
 def test_upload_needs_a_token_and_a_file(client, storage, member, auth_headers):

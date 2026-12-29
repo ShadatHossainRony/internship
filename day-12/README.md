@@ -675,6 +675,7 @@ Uploads go **through** the API, so nothing is stored before it has been checked 
 | Goes wrong at | Result |
 | --- | --- |
 | the upload (storage down or too slow) | 503; no row was written, so there is nothing to roll back |
+| an object with that name already exists | uploads are create-only (`if_generation_match=0`), so storage refuses: 409 "A stored file already has this name", and the existing file keeps its bytes ([§20](#20-assignment-a-feature-someone-else-broke)) |
 | the `INSERT` or `COMMIT`, after the upload | the object stays in the bucket without a row: an orphan. Rare (the database would have to fail in the moment after the upload), and harmless to users, but it costs storage. A lifecycle rule or a cleanup job would remove such objects |
 | later: the user is deleted | `ON DELETE CASCADE` removes the rows. The objects stay under `users/<id>/`, and a real deletion would also delete that prefix |
 
@@ -1644,6 +1645,17 @@ blob.upload_from_string(data, content_type=content_type, timeout=TIMEOUT, if_gen
 | `test_an_existing_object_is_never_replaced` (new) | a precondition failure becomes `ObjectExists` |
 
 With the bug put back, **4 of these tests fail**; with the fix, the whole suite passes (213 tests, 100% coverage, plus the known PostgreSQL 16 failure).
+
+**Applied to this repository too.** This code never had the `FileCreate` bug: it makes the id inside `upload()`, once per call. But it had the same weakness: a storage write could replace an existing file. Now, in this repository as well:
+
+- **`FileStorage.upload` is create-only.** A precondition failure becomes `ObjectExists`, a 409.
+- **The service tests' fake repository** refuses a duplicate id.
+- **Three new tests:**
+  - `test_an_existing_object_is_never_replaced` (storage);
+  - `test_every_upload_gets_its_own_id` (service);
+  - `test_an_existing_object_is_a_409_and_saves_nothing` (API: the second upload to a taken name gets 409 `A stored file already has this name`, the first file keeps its bytes, and no row is added).
+
+Run against the emulator, the real `FileStorage` stored the first write to a name, refused the second with `ObjectExists`, and kept the content `first`.
 
 **Verified end to end** with the same browser steps:
 

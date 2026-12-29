@@ -8,12 +8,12 @@ import pytest
 import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from google.api_core.exceptions import ServiceUnavailable
+from google.api_core.exceptions import PreconditionFailed, ServiceUnavailable
 from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import RefreshError
 from google.oauth2 import service_account
 
-from app.core.exceptions import StorageUnavailable
+from app.core.exceptions import ObjectExists, StorageUnavailable
 from app.storage import gcs
 from app.storage.gcs import FileStorage, content_disposition
 
@@ -59,8 +59,15 @@ def test_upload_sends_the_bytes_and_type_with_a_timeout(monkeypatch, client_clas
     FileStorage("user-files").upload("users/1/2", b"hello", "text/plain")
     client_class.return_value.bucket.return_value.blob.assert_called_once_with("users/1/2")
     blob(client_class).upload_from_string.assert_called_once_with(
-        b"hello", content_type="text/plain", timeout=10
+        b"hello", content_type="text/plain", timeout=10, if_generation_match=0
     )
+
+
+def test_an_existing_object_is_never_replaced(monkeypatch, client_class):
+    use_credentials(monkeypatch, Mock())
+    blob(client_class).upload_from_string.side_effect = PreconditionFailed("exists")
+    with pytest.raises(ObjectExists):
+        FileStorage("user-files").upload("users/1/2", b"hello", "text/plain")
 
 
 @pytest.mark.parametrize("error", [ServiceUnavailable("down"), requests.ConnectionError("refused")])

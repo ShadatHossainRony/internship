@@ -100,5 +100,9 @@ class UnsupportedFileType(UnsupportedTypeError):
     message = "Only PNG, JPEG, PDF and plain text files are accepted"
 
 
+class ObjectExists(ConflictError):
+    message = "A stored file already has this name"
+
+
 class StorageUnavailable(UnavailableError):
     message = "File storage is unavailable"

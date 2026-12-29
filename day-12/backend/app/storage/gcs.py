@@ -7,14 +7,14 @@ from urllib.parse import quote
 
 import google.auth
 import requests
-from google.api_core.exceptions import GoogleAPIError
+from google.api_core.exceptions import GoogleAPIError, PreconditionFailed
 from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 from google.cloud import storage
 from google.oauth2 import service_account
 
-from app.core.exceptions import StorageUnavailable
+from app.core.exceptions import ObjectExists, StorageUnavailable
 
 TIMEOUT = 10  # seconds per call, so a stuck storage service can't hold a request forever
 ERRORS = (GoogleAPIError, GoogleAuthError, requests.RequestException)
@@ -42,7 +42,12 @@ class FileStorage:
     def upload(self, name: str, data: bytes, content_type: str) -> None:
         try:
             blob = self.bucket.blob(name)
-            blob.upload_from_string(data, content_type=content_type, timeout=TIMEOUT)
+            # if_generation_match=0: create only. An object that already exists is never replaced.
+            blob.upload_from_string(
+                data, content_type=content_type, timeout=TIMEOUT, if_generation_match=0
+            )
+        except PreconditionFailed as error:
+            raise ObjectExists() from error
         except ERRORS as error:
             raise StorageUnavailable() from error
 

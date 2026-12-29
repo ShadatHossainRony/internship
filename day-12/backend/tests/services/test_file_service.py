@@ -30,6 +30,9 @@ class FakeFileRepository:
         return [file for file in self.rows.values() if file.owner_id == owner_id]
 
     def add(self, file):
+        # As strict as the files_pkey primary key: a dict would silently replace the row (§20).
+        if file.id in self.rows:
+            raise ValueError(f"duplicate key value violates files_pkey: {file.id}")
         self.rows[file.id] = file
 
 
@@ -133,6 +136,16 @@ def test_a_failed_upload_writes_no_row(service, session, storage, files, member)
         service.upload(member, "photo.png", PNG)
     assert files.rows == {}
     session.commit.assert_called_once()  # only the one that handed the connection back
+
+
+def test_every_upload_gets_its_own_id(service, storage, member):
+    first = service.upload(member, "a.txt", b"a")
+    second = service.upload(member, "b.txt", b"b")
+    assert first.id != second.id
+    assert [c.args[0] for c in storage.upload.call_args_list] == [
+        first.object_name,
+        second.object_name,
+    ]
 
 
 def test_users_list_only_their_own_files(service, member, admin):
