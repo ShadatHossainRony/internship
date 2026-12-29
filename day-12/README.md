@@ -13,7 +13,7 @@ The work is done step by step, and this README grows with it.
 | 3 | GCS upload endpoint with signed URLs (local emulator first, real bucket at the end) | done with the emulator: [§10](#10-private-files-in-cloud-storage)–[§14](#14-the-my-files-page); a real bucket comes at the end |
 | 4 | GitHub Actions: ruff, tests and image builds on every pull request | done: the first run on pull request #1 passed in 3 min 36 s ([§15](#15-the-github-actions-workflow)) |
 | 5 | Debugging exercises: browser → API, slow endpoint and `EXPLAIN`, `git bisect`, intermittent timeout | done: [§16](#16-exercise-the-button-that-seems-to-work)–[§19](#19-exercise-the-request-that-sometimes-times-out); two real fixes came out of it (an index for the user list, and uploads no longer hold a database connection) |
-| 6 | Root-cause investigation of a feature broken by someone else | |
+| 6 | Root-cause investigation of a feature broken by someone else | done: found and fixed in the broken copy ([§20](#20-assignment-a-feature-someone-else-broke)); matches the sealed answer key |
 
 ## Contents
 
@@ -44,6 +44,8 @@ The work is done step by step, and this README grows with it.
   17. [Exercise: the endpoint that got slow](#17-exercise-the-endpoint-that-got-slow)
   18. [Exercise: it worked yesterday](#18-exercise-it-worked-yesterday)
   19. [Exercise: the request that sometimes times out](#19-exercise-the-request-that-sometimes-times-out)
+- **Root-cause investigation**
+  20. [Assignment: a feature someone else broke](#20-assignment-a-feature-someone-else-broke)
 - [Checks so far](#checks-so-far)
 
 ## Run it with Docker
@@ -101,7 +103,7 @@ The database has no published port. Use `sudo docker compose exec db psql -U app
 day-12/
 ├── compose.yaml                db, migrate, api, gcs, web; three networks; two volumes; four secrets
 ├── secrets/                    git-ignored: db_password, database_url, jwt_secret_key, gcs_signer.json
-├── debug/                      broken overrides, a patch, a slow proxy and helpers for the exercises (§8–§9, §16–§19)
+├── debug/                      broken overrides, patches, a slow proxy and helpers for the exercises (§8–§9, §16–§20)
 ├── scripts/                    make-secrets.sh, smoke-test.sh (also used by CI)
 ├── docs/                       screenshots
 ├── backend/                    the Day 9 API
@@ -1488,6 +1490,187 @@ Other intermittent failures from this day, with the same pattern ("sometimes" ha
 | `test_users_list_only_their_own_files` ([Checks](#checks-so-far)) | the test failed about half the time | `now()` is the transaction's start time, and the tie was broken by random ids |
 | the first Cloud Run port test ([§9.1](#91-cloud-runs-container-contract)) | even the correct container "failed" | a fixed `sleep 5` raced against the container's start |
 | the user list with tied times ([§17](#17-exercise-the-endpoint-that-got-slow)) | a user could show up on two pages | no tie-breaker in `ORDER BY` |
+
+---
+
+# Root-cause investigation
+
+## 20. Assignment: a feature someone else broke
+
+> *Given a deliberately broken end-to-end feature, identify and fix the root cause rather than simply applying the first workaround that makes the error disappear.*
+
+**How it was set up, so the investigation was real.** A separate helper agent planted the bug, not the investigator:
+
+| Rule | Why |
+| --- | --- |
+| The agent worked in a **copy of `day-12/` without git history** | no `git diff` or `bisect` shortcut. The investigation had to start from symptoms |
+| It picked the feature and the cause itself, with orders to make a wrong quick fix tempting | the investigator couldn't know where to look |
+| It wrote an **answer key** into a file opened only after the investigation | to check afterwards that nothing was missed |
+| The investigator got only a **bug report**, written like a QA ticket | the same starting point as a real incident |
+
+`debug/step6-planted.patch` contains the planted change, so the exercise can be repeated: `git apply day-12/debug/step6-planted.patch`.
+
+### The bug report (short version)
+
+> Since the latest deploy, uploads on *My files* fail with **"Conflicts with existing data"**. The first upload of the morning worked; every upload after that fails, and a colleague's very first upload failed too. **Worse:** downloading the earlier `report.pdf` now returns the content of `notes.txt`, the file that "failed" to upload. After a redeploy, someone gets one successful upload, then it fails again. Everything else works.
+
+### 1. Reproduce it
+
+A browser test followed the report: a new user alice uploads `report.pdf`, `notes.txt`, then `report.pdf` again; a second new user bob uploads once.
+
+```text
+alice  upload report.pdf: [status] "Uploaded report.pdf."
+       upload notes.txt:  [alert]  "Conflicts with existing data"
+       upload report.pdf: [alert]  "Conflicts with existing data"
+```
+
+Reproduced on the first try.
+
+### 2. Follow the error through the layers
+
+```text
+Next.js   [app] api_failed method="POST" path="/files" status=409
+          [app] file_rejected status=409
+FastAPI   INFO app.audit file_uploaded user=e4c0cec4-… file=e7460c9e-1e8d-4e9e-9656-9ae3c203f91c size=77
+          "POST /api/v1/files HTTP/1.1" 201 Created
+          WARNING app integrity_error constraint=files_pkey path=/api/v1/files
+          "POST /api/v1/files HTTP/1.1" 409 Conflict
+```
+
+"Conflicts with existing data" is the message of Day 8's `integrity_error_handler`. It hides the details from the client but **logs the constraint name**, and `files_pkey` is the files table's **primary key**. Some upload was inserting a row with an id that already exists. PostgreSQL's own log says which:
+
+```text
+ERROR:  duplicate key value violates unique constraint "files_pkey"
+DETAIL:  Key (id)=(e7460c9e-1e8d-4e9e-9656-9ae3c203f91c) already exists.
+STATEMENT:  INSERT INTO files (id, owner_id, filename, content_type, size) VALUES ($1::UUID, …)
+```
+
+`e7460c9e-…` is exactly the id of alice's **first, successful** upload. Both failed inserts used it.
+
+### 3. Narrow it down with experiments
+
+| Experiment | Result | Conclusion |
+| --- | --- | --- |
+| a brand-new user, carol, uploads twice with `curl`, **no frontend** | 409, 409: both with id `e7460c9e-…` | not the frontend; not per user. The id is shared by everyone |
+| restart the API, carol uploads twice | 201 with a **new** id `4e4203b8-…`, then 409 with that same `4e4203b8-…` | the id is created **once per process** |
+
+Only now was it time to read code, with a precise question: where is a file's id made? `grep uuid` in the upload path:
+
+```python
+# app/schemas/file.py
+class FileCreate(BaseModel):
+    """A new file's row, like UserRegister for a new user. The id is made here, not by the
+    database, so the bytes can be stored before the row."""
+
+    id: uuid.UUID = uuid.uuid4()        # ← evaluated once
+```
+
+```python
+# app/services/file.py, FileService.upload
+new = FileCreate(owner_id=actor.id, filename=…, content_type=…, size=len(data))
+file = StoredFile(**new.model_dump())
+```
+
+### Root cause
+
+`id: uuid.UUID = uuid.uuid4()` **calls** `uuid4()` once, when Python executes the class body, which happens when the module is imported. Pydantic then uses that one value as the default for every instance. It's the same trap as a function default argument (`def f(x=[])`), in a class.
+
+Everything in the report follows from it:
+
+| Symptom in the report | Why |
+| --- | --- |
+| the first upload after a deploy works | the id is new and not in the table yet |
+| every later upload fails, for everyone | same id → `INSERT` violates `files_pkey` → 409 |
+| a colleague's very first upload fails | the id isn't per user; someone already used it |
+| `report.pdf` now downloads as `notes.txt` | the object name is `users/<owner>/<id>`, and the bytes are stored **before** the row ([§19](#19-exercise-the-request-that-sometimes-times-out)). The same user's next upload **overwrote** the earlier object, then its `INSERT` failed |
+| "after a redeploy, one upload works" | a new process makes a new id |
+
+### Why the tests stayed green
+
+The agent had changed two tests, the way a hurried developer might:
+
+- **`tests/api/test_files.py::test_users_list_only_their_own_files`** no longer uploads twice for the same user, and **never checks the status** of the second upload (the admin's), which was a 409.
+- **`tests/services/test_file_service.py::test_users_list_only_their_own_files`** swapped the two uploads. Its fake repository stores rows in a **dict keyed by id**, so the second row silently **replaced** the first. The real database refuses that with its primary key; the fake didn't.
+
+Each test starts a new transaction that is rolled back, so the shared id never collided **between** tests, only within one. Linters don't help either. Tested with ruff: `B008` flags `def f(x=uuid4())` and `RUF009` flags a **dataclass** field `= uuid4()`, but nothing flags it on a pydantic `BaseModel`.
+
+### What it destroyed: the blast radius
+
+A small script compared every row of `files` with its object in the bucket. It checked whether the object exists and whether type and size match, and whether any object has no row:
+
+```text
+WRONG CONTENT   qa1@step6.example.com   report.pdf   row says application/pdf, 96 B; object is text/plain, 30 B
+WRONG CONTENT   qa2@step6.example.com   list.txt     row says text/plain, 18 B; object is text/plain, 30 B
+ORPHAN OBJECT   users/cf144bf2-…/be1b8f79-…   (text/plain, 18 B, no row)
+ORPHAN OBJECT   users/eb955377-…/e7460c9e-…   (text/plain, 4 B, no row)
+```
+
+**The check can't see everything.** Carol's `one.txt` row now serves the text `two`: her second upload overwrote it with a file of the same size and type, so nothing in the database differs. The objects carry a `generation`, an `md5Hash` and a `crc32c`, but the `files` table stores none of them. Storing the checksum in the row would make such damage detectable.
+
+### Workarounds that make the error disappear without fixing it
+
+| "Fix" | What would really happen |
+| --- | --- |
+| catch the `IntegrityError` and retry the insert with a new id | the upload "works", but the bytes were already written under the old id: the download 404s, and the earlier file is still overwritten |
+| drop `id` from `FileCreate` and let the database make it | the object is named before the row exists, so every file goes to `users/<owner>/None`, overwriting the previous one |
+| `merge()` or an upsert instead of `add()` | each upload replaces the previous row: earlier files vanish from the list |
+| a nicer message or a retry in the frontend | the cause is entirely in the backend |
+| restart the API | exactly one more upload works |
+
+### Fix
+
+**1. The root cause**, one line:
+
+```python
+id: uuid.UUID = Field(default_factory=uuid.uuid4)   # a new UUID for every instance
+```
+
+**2. A safety net, so a collision can never destroy data.** Uploads became **create-only**:
+
+```python
+blob.upload_from_string(data, content_type=content_type, timeout=TIMEOUT, if_generation_match=0)
+```
+
+`if_generation_match=0` means "only if no object with this name exists yet". Cloud Storage answers **412 Precondition Failed** otherwise, which `FileStorage` turns into `ObjectExists`, a 409 "A stored file already has this name". The emulator enforces it too: a second create-only write to the same name was refused, and the object kept its first content. With this in place, the planted bug would have produced 409s but **no overwritten files**.
+
+**3. Tests that would have caught it:**
+
+| Test | Checks |
+| --- | --- |
+| the API test, restored | the same user uploads twice: **both 201**, different ids, both listed |
+| the service test, restored, and a stricter fake repository | the fake now refuses a duplicate id, like `files_pkey` does |
+| `test_every_upload_gets_its_own_id` (new) | two uploads get two ids and two object names |
+| `test_new_file_ids_are_made_per_instance` (new) | `FileCreate(...).id` differs between two instances |
+| `test_an_existing_object_is_never_replaced` (new) | a precondition failure becomes `ObjectExists` |
+
+With the bug put back, **4 of these tests fail**; with the fix, the whole suite passes (213 tests, 100% coverage, plus the known PostgreSQL 16 failure).
+
+**Verified end to end** with the same browser steps:
+
+```text
+alice  upload report.pdf:      [status] "Uploaded report.pdf."      (file b9f743f7-…)
+       upload notes.txt:       [status] "Uploaded notes.txt."       (file 195e4cdb-…)
+       upload report.pdf:      [status] "Uploaded report.pdf."      (file fd9bed36-…)
+bob    upload colleague.txt:   [status] "Uploaded colleague.txt."
+alice  downloads report.pdf:   77 bytes, equals report.pdf: true
+```
+
+The consistency check showed the same 4 old problems and no new ones. **The code fix doesn't repair data.** For an incident like this on real Cloud Storage:
+- **restore:** the overwritten versions can only come back from **object versioning** or **soft delete**, if the bucket has them;
+- **tell people:** the affected users should be told;
+- **clean up:** orphans need a clean-up job.
+
+### Checked against the answer key
+
+The answer key, opened only now, describes the same root cause (`FileCreate.id = uuid.uuid4()`), the same two weakened tests, the same corruption and orphans, and the same fix. A full comparison of the copy with the original code found **no other planted change**: four backend files, nothing in the frontend. The safety net, the stricter fake and the blast-radius check went beyond the key.
+
+### Lessons
+
+- **Follow the error to the place that knows the most.** The browser said "Conflicts with existing data", the API log said `files_pkey`, and PostgreSQL said *which* key. Each layer added one fact.
+- **Experiments before code.** Two cheap experiments (another user, a restart) turned "uploads fail" into "the id is fixed per process", which pointed at one line.
+- **A fake must be as strict as the real thing.** The dict-based repository accepted duplicate ids, which the database would never do, and that hid the bug.
+- **A test that ignores a status code checks nothing.** Assert the status of every request a test makes.
+- **Order matters when two systems are written.** Storing the bytes before the row (which fixed §19) also meant a failed insert could leave damage behind. A create-only precondition makes that order safe.
 
 ---
 

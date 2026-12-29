@@ -1,0 +1,84 @@
+diff -ru a/day-12/backend/app/schemas/file.py b/day-12/backend/app/schemas/file.py
+--- a/day-12/backend/app/schemas/file.py	2026-12-30 03:02:00.327822809 +0600
++++ b/day-12/backend/app/schemas/file.py	2026-12-30 03:02:00.365613392 +0600
+@@ -16,6 +16,17 @@
+     created_at: datetime
+ 
+ 
++class FileCreate(BaseModel):
++    """A new file's row, like UserRegister for a new user. The id is made here, not by the
++    database, so the bytes can be stored before the row."""
++
++    id: uuid.UUID = uuid.uuid4()
++    owner_id: uuid.UUID
++    filename: str
++    content_type: str
++    size: int
++
++
+ class FileUrl(BaseModel):
+     url: str
+     expires_at: datetime
+diff -ru a/day-12/backend/app/services/file.py b/day-12/backend/app/services/file.py
+--- a/day-12/backend/app/services/file.py	2026-12-30 03:02:00.332338956 +0600
++++ b/day-12/backend/app/services/file.py	2026-12-30 03:02:00.365717628 +0600
+@@ -9,7 +9,7 @@
+ from app.core.exceptions import EmptyFile, FileNotFound, FileTooLarge, UnsupportedFileType
+ from app.db.models import StoredFile, User
+ from app.repositories.file import FileRepository
+-from app.schemas.file import FileUrl
++from app.schemas.file import FileCreate, FileUrl
+ from app.storage.gcs import FileStorage
+ 
+ audit = logging.getLogger("app.audit")
+@@ -65,14 +65,13 @@
+         if content_type is None:
+             raise UnsupportedFileType()
+ 
+-        # The id is made here, not by the database, so the bytes can be stored before the row.
+-        file = StoredFile(
+-            id=uuid.uuid4(),
++        new = FileCreate(
+             owner_id=actor.id,
+             filename=clean_filename(filename),
+             content_type=content_type,
+             size=len(data),
+         )
++        file = StoredFile(**new.model_dump())
+         # Storage can be slow. Ending the transaction that loaded the user hands its connection
+         # back to the pool, so a slow upload doesn't hold one while it waits (§19).
+         self.db.commit()
+diff -ru a/day-12/backend/tests/api/test_files.py b/day-12/backend/tests/api/test_files.py
+--- a/day-12/backend/tests/api/test_files.py	2026-12-30 03:02:00.337306092 +0600
++++ b/day-12/backend/tests/api/test_files.py	2026-12-30 03:02:00.365911249 +0600
+@@ -87,14 +87,12 @@
+ 
+ 
+ def test_users_list_only_their_own_files(client, storage, member, admin, auth_headers):
+-    first = upload(client, auth_headers(member), b"first", "first.txt").json()
+-    second = upload(client, auth_headers(member), b"second", "second.txt").json()
++    mine = upload(client, auth_headers(member), b"mine", "mine.txt").json()
+     upload(client, auth_headers(admin), b"admin's", "admin.txt")
+ 
+-    # Only ownership here: both rows share one now() inside the test transaction, so their order
+-    # is decided by the id. test_file_repository.py checks the order with explicit times.
++    # Only ownership here; test_file_repository.py checks the order with explicit times.
+     response = client.get(FILES, headers=auth_headers(member))
+-    assert {file["id"] for file in response.json()} == {first["id"], second["id"]}
++    assert [file["id"] for file in response.json()] == [mine["id"]]
+ 
+ 
+ def test_download_url(client, storage, member, admin, make_user, auth_headers):
+diff -ru a/day-12/backend/tests/services/test_file_service.py b/day-12/backend/tests/services/test_file_service.py
+--- a/day-12/backend/tests/services/test_file_service.py	2026-12-30 03:02:00.342553563 +0600
++++ b/day-12/backend/tests/services/test_file_service.py	2026-12-30 03:02:00.365827449 +0600
+@@ -136,8 +136,8 @@
+ 
+ 
+ def test_users_list_only_their_own_files(service, member, admin):
+-    mine = service.upload(member, "mine.txt", b"mine")
+     service.upload(admin, "theirs.txt", b"theirs")
++    mine = service.upload(member, "mine.txt", b"mine")
+     assert service.list_files(member) == [mine]
+ 
+ 
