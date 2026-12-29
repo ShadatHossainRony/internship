@@ -20,7 +20,7 @@ class UserRepository:
         return self.db.scalar(select(User).where(User.email == email))
 
     def list(self, skip: int, limit: int) -> list[User]:
-        stmt = select(User).order_by(User.created_at).offset(skip).limit(limit)
+        stmt = select(User).order_by(User.created_at, User.id).offset(skip).limit(limit)
         return list(self.db.scalars(stmt))
 
     def owns_projects(self, user_id: uuid.UUID) -> bool:

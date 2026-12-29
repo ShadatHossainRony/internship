@@ -23,6 +23,9 @@ class Base(DeclarativeBase):
 
 class User(Base):
     __tablename__ = "users"
+    # The user list is sorted by created_at (id breaks ties). With this index PostgreSQL reads
+    # the rows already in order and stops after one page, instead of sorting the whole table.
+    __table_args__ = (Index("ix_users_created_at_id", "created_at", "id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=func.uuidv7())
     email: Mapped[str] = mapped_column(unique=True)

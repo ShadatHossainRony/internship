@@ -40,6 +40,13 @@ def test_list_is_ordered_by_creation_and_paged(repo, member, make_user):
     assert repo.list(1, 2) == ordered[1:3]
 
 
+def test_list_breaks_ties_by_id(repo, make_user):
+    # Three users with the same created_at (this test's now()). Ordered by id, a page always
+    # holds the same rows, so paging can't show a user twice or skip one.
+    users = [make_user() for _ in range(3)]
+    assert repo.list(0, 10) == sorted(users, key=lambda user: user.id)
+
+
 def test_owns_projects(repo, db, member, admin):
     db.add(Project(code="P-1", name="Project", owner_id=admin.id))
     db.commit()
